@@ -1,5 +1,5 @@
 name: "NiiNiiX Agenda-check"
-version: "0.1.0"
+version: "0.1.1"
 slug: "niiniix_agenda_check"
 description: "Controleert eigen websiteboekingen tegen de SMG-kameragenda. De proefversie wijzigt niets."
 url: "https://github.com/jwberends76/niiniix-agenda-pi"

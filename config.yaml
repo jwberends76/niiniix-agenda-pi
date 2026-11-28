@@ -1,0 +1,19 @@
+name: "NiiNiiX Agenda-check"
+version: "0.1.0"
+slug: "niiniix_agenda_check"
+description: "Controleert eigen websiteboekingen tegen de SMG-kameragenda. De proefversie wijzigt niets."
+url: "https://github.com/jwberends76/niiniix-agenda-pi"
+arch:
+  - aarch64
+machine:
+  - raspberrypi4-64
+startup: application
+boot: auto
+init: true
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:calendar-check
+panel_title: "Agenda-check"
+map:
+  - type: data
+    path: /data

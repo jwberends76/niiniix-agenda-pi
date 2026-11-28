@@ -153,30 +153,36 @@ async function scan(wpPage, smgPage) {
 }
 
 async function main() {
-  const context = await chromium.launchT\��\�[��۝^
-�ђSKXY\�Έ�[�K��Y]�ܝ���Y�L͍�ZY��
-�K�\��Έ��KY\�X�KY]�\�K]\�Y�I�K�JN]Y�\�H�۝^�Y�\�
-N�ۜ��Y�HHY�\��H]�Z]�۝^��]�Y�J
-N]�Z]�Y�K�����АT�K��Z][�[�	��X�۝[��YY	�JK��]�
+  const context = await chromium.launchPersistentContext(PROFILE, {
+    headless: false,
+    viewport: { width: 1366, height: 860 },
+    args: ['--disable-dev-shm-usage'],
+  });
+  let pages = context.pages();
+  const wpPage = pages[0] || await context.newPage();
+  await wpPage.goto(WP_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
+  const smgPage = await context.newPage();
+  await smgPage.goto(SMG_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
 
+  console.log('Agenda-check gestart. Log zelf in op de twee sites in het zichtbare Chromium-venster. Er worden geen agenda-wijzigingen uitgevoerd.');
+  while (true) {
+    const started = new Date().toISOString();
+    try {
+      const result = await scan(wpPage, smgPage);
+      const report = { checkedAt: started, ...result };
+        await fs.writeFile(STATUS_FILE, JSON.stringify(report, null, 2), { mode: 0o600 });
+      console.log(report.state + ' | ' + (report.checked || 0) + ' websiteboekingen gecontroleerd | ' + started);
+      for (const item of report.results || []) {
+        if (item.status !== 'OK') console.log(item.status + ' ' + item.ref + ' ' + item.date + ' ' + item.start + '-' + item.bookingEnd + '; verwacht SMG tot ' + item.smgExpectedEnd);
+      }
+    } catch (error) {
+      console.log('SCANFOUT | ' + error.message);
+    }
+    await sleep(INTERVAL_MS);
+  }
+}
 
-HO��JN�ۜ��Y�Y�HH]�Z]�۝^��]�Y�J
-N]�Z]�Y�Y�K�����Q�АT�K��Z][�[�	��X�۝[��YY	�JK��]�
-
-
-HO��JN��ۜ��K���	�Y�[�KX�X���\�\�����[�[��H�YH�]\�[�]�X��\�H���Z][K]�[��\��\��ܙ[��Y[�Y�[�K]�Z��Y�[��[�Z]�]��\���N�[H
-�YJH�ۜ��\�YH�]�]J
-K��T����[��
-N�H�ۜ��\�[H]�Z]��[��Y�K�Y�Y�JN�ۜ��\ܝH��X��Y]��\�Y����\�[N]�Z]�˝ܚ]Q�[J�UT�ђSK��Ӌ���[��Y�J�\ܝ�[�K�[�N�͌JN�ۜ��K���	ܙ\ܝ��]_H	ܙ\ܝ��X��YH�X��]X��Z�[��[��X�۝��Y\�	��\�YX
-N�܈
-�ۜ�][Hو�\ܝ��\�[��JHY�
-][K��]\�OOH	����H�ۜ��K���	�][K��]\�H	�][K��Y�H	�][K�]_H	�][K��\�KI�][K�����[��[�N��\��X��Q��	�][K��Y�^X�Y[�X
-NB�H�]�
-\��܊H�ۜ��K�����S���U	�\��܋�Y\��Y�_X
-NB�]�Z]�Y\
-S�T��S�T�NB�B��XZ[�
-K��]�
-
-\��܊HO��ۜ��K�\��܊�UPS	�\��܋�Y\��Y�_X
-N���\�˙^]
-JNJN�
+main().catch((error) => {
+  console.error('FATAAL | ' + error.message);
+  process.exit(1);
+});

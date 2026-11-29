@@ -1,0 +1,31 @@
+alias: NiiNiiX Agenda-check meldingen
+description: Toont resultaten en verbindingswaarschuwingen van de Raspberry Pi op het Home Assistant-dashboard.
+triggers:
+  - trigger: webhook
+    webhook_id: VERVANG_DOOR_DE_LOKALE_WEBHOOK_ID
+    allowed_methods:
+      - POST
+    local_only: true
+conditions: []
+actions:
+  - action: persistent_notification.create
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+      notification_id: "{{ trigger.json.notification_id }}"
+  - action: browser_mod.popup
+    data:
+      title: "{{ trigger.json.title }}"
+      content:
+        type: markdown
+        content: "{{ trigger.json.message }}"
+      initial_style: normal
+      tag: niiniixagendacheck
+      right_button: "{{ trigger.json.button_label }}"
+      right_button_action:
+        action: browser_mod.navigate
+        data:
+          path: "{{ trigger.json.button_path }}"
+      right_button_close: true
+mode: queued
+

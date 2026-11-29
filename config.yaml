@@ -1,7 +1,7 @@
 name: "NiiNiiX Agenda-check"
-version: "0.1.1"
+version: "0.2.0"
 slug: "niiniix_agenda_check"
-description: "Controleert eigen websiteboekingen tegen de SMG-kameragenda. De proefversie wijzigt niets."
+description: "Sluit toekomstige website- en handmatige boekingen in SMG en meldt de uitkomst op het Home Assistant-dashboard."
 url: "https://github.com/jwberends76/niiniix-agenda-pi"
 arch:
   - aarch64
@@ -17,3 +17,11 @@ panel_title: "Agenda-check"
 map:
   - type: data
     path: /data
+options:
+  dashboard_webhook_id: ""
+  test_booking_ref: ""
+  test_booking_month: ""
+schema:
+  dashboard_webhook_id: str
+  test_booking_ref: str
+  test_booking_month: str

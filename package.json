@@ -1,10 +1,14 @@
 {
   "name": "niiniix-agenda-check",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Read-only comparison of NiiNiiX website bookings and SMG room 804",
+  "description": "Auto-blocks NiiNiiX website and manual bookings in SMG room 804 and reports status to Home Assistant",
   "main": "index.js",
+  "scripts": {
+    "test": "node --test"
+  },
   "dependencies": {
     "playwright": "1.58.0"
   }
 }
+

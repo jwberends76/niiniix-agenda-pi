@@ -1,23 +1,38 @@
 const fs = require('node:fs/promises');
-const path = require('node:path');
-const { chromium } = require('playwright');
 
 const WP_BASE = 'https://privesaunarosmalen.nl/wp-admin/admin.php?page=nnx-bookings';
 const SMG_BASE = 'https://hosts.specialmoments.group/rooms/804/planning';
 const PROFILE = '/data/chromium';
 const STATUS_FILE = '/data/status.json';
+const OPTIONS_FILE = '/data/options.json';
+const SNAPSHOT_FILE = '/data/booking-snapshot.json';
+const NOTIFICATION_STATE_FILE = '/data/notification-state.json';
 const INTERVAL_MS = 10 * 60 * 1000;
 const HORIZON_MONTHS = 3;
+const HOME_ASSISTANT_WEBHOOK_BASE = 'http://homeassistant:8123/api/webhook/';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pad = (n) => String(n).padStart(2, '0');
-const monthKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
-const dateKey = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
+const dateKey = (y, m, d) => String(y) + '-' + pad(m) + '-' + pad(d);
 
-function localTimePlusBuffer(time, minutes) {
-  const [h, m] = time.split(':').map(Number);
-  const total = h * 60 + m + minutes;
-  return `${pad(Math.floor(total / 60) % 24)}:${pad(total % 60)}`;
+function addDays(date, days) {
+  const parts = date.split('-').map(Number);
+  const value = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + days));
+  return dateKey(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate());
+}
+
+function localDateString(value = new Date()) {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Europe/Amsterdam', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(value);
+}
+
+function monthList() {
+  const [year, month] = localDateString().split('-').map(Number);
+  return Array.from({ length: HORIZON_MONTHS }, (_, i) => {
+    const d = new Date(Date.UTC(year, month - 1 + i, 1));
+    return String(d.getUTCFullYear()) + '-' + pad(d.getUTCMonth() + 1);
+  });
 }
 
 function normalizeClock(value) {
@@ -31,25 +46,72 @@ function toMinutes(value) {
   return hours * 60 + minutes;
 }
 
-function monthList() {
-  const local = new Intl.DateTimeFormat('sv-SE', {
-    timeZone: 'Europe/Amsterdam', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
-  const [year, month] = local.split('-').map(Number);
-  return Array.from({ length: HORIZON_MONTHS }, (_, i) => {
-    const d = new Date(Date.UTC(year, month - 1 + i, 1));
-    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
-  });
+function expectedWindow(booking) {
+  let endDate = booking.endDate || booking.date;
+  let total = toMinutes(booking.end) + 30;
+  while (total >= 1440) {
+    total -= 1440;
+    endDate = addDays(endDate, 1);
+  }
+  const end = pad(Math.floor(total / 60)) + ':' + pad(total % 60);
+  const startDateParts = booking.date.split('-').map(Number);
+  const endDateParts = endDate.split('-').map(Number);
+  const dayOffset = Math.round(
+    (Date.UTC(endDateParts[0], endDateParts[1] - 1, endDateParts[2]) -
+      Date.UTC(startDateParts[0], startDateParts[1] - 1, startDateParts[2])) / 86400000
+  );
+  return {
+    date: booking.date,
+    end,
+    endDate,
+    startMinutes: toMinutes(booking.start),
+    endMinutes: toMinutes(end) + dayOffset * 1440,
+  };
 }
 
 function parseBookingRow(text) {
-  const ref = text.match(/\bNNX-[A-Z0-9-]+\b/i)?.[0];
-  const when = text.match(/(\d{2})-(\d{2})-(\d{4})\s+(\d{2}:\d{2})\s*[–-]\s*(?:(\d{2})-(\d{2})-(\d{4})\s+)?(\d{2}:\d{2})/);
+  const ref = text.match(/\b(?:NNX|HAND)-[A-Z0-9-]+\b/i)?.[0];
+  const when = text.match(/(\d{2})-(\d{2})-(\d{4})\s+(\d{2}:\d{2})\s*[-–—]\s*(?:(\d{2})-(\d{2})-(\d{4})\s+)?(\d{2}:\d{2})/);
   if (!ref || !when) return null;
   const [, sd, sm, sy, start, ed, em, ey, end] = when;
   const date = dateKey(Number(sy), Number(sm), Number(sd));
   const endDate = ed ? dateKey(Number(ey), Number(em), Number(ed)) : date;
+  if (!isValidDate(date) || !isValidDate(endDate) || !Number.isFinite(toMinutes(start)) || !Number.isFinite(toMinutes(end))) return null;
   return { ref, date, endDate, start, end };
+}
+
+function isValidDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function sourceMatchesBookingRow(text, booking) {
+  if (/\b(geannuleerd|annulering|gecancelled|cancelled|vervallen)\b/i.test(text)) return false;
+  if (booking.ref.toUpperCase().startsWith('NNX-')) return /eigen website/i.test(text);
+  if (booking.ref.toUpperCase().startsWith('HAND-')) return /handmatig/i.test(text);
+  return false;
+}
+
+function bookingFingerprint(booking) {
+  return [booking.date, booking.start, booking.endDate, booking.end].join('|');
+}
+
+function bookingIsPast(booking) {
+  const today = localDateString();
+  if (booking.date < today) return true;
+  if (booking.date > today) return false;
+  const now = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(new Date());
+  return toMinutes(booking.start) <= toMinutes(now);
+}
+
+function weekdayName(date) {
+  return new Intl.DateTimeFormat('nl-NL', {
+    timeZone: 'Europe/Amsterdam', weekday: 'long',
+  }).format(new Date(date + 'T12:00:00Z')).toLowerCase();
 }
 
 async function bodyText(page) {
@@ -57,53 +119,329 @@ async function bodyText(page) {
   catch { return ''; }
 }
 
-async function isWpReady(page) {
+async function pageFailureState(page) {
   const url = page.url();
-  const body = await bodyText(page);
-  return url.includes('/wp-admin/') && /Boekingsagenda|NiiNiiX Boekingen/.test(body);
+  if (/\/wp-login\.php|\/(?:login|signin|sign-in)(?:\/|$)/i.test(url)) return 'LOGIN_REQUIRED';
+  try {
+    if (await page.locator('input[type="password"]:visible').count()) return 'LOGIN_REQUIRED';
+  } catch {}
+  return 'VERBINDING_VERLOREN';
 }
 
-async function isSmgReady(page) {
+async function isWpReady(page, month) {
+  try {
+    const url = new URL(page.url());
+    if (!url.pathname.endsWith('/wp-admin/admin.php') ||
+        url.searchParams.get('page') !== 'nnx-bookings' ||
+        url.searchParams.get('nnx_month') !== month) return false;
+  } catch {
+    return false;
+  }
   const body = await bodyText(page);
-  return page.url().includes('/rooms/804/planning') && body.includes('Lijst aan events op');
+  return /Boekingsagenda|NiiNiiX Boekingen/.test(body);
 }
 
-async function collectWebsiteBookings(page) {
+function smgDateLabel(date) {
+  const [year, month, day] = date.split('-');
+  return day + '-' + month + '-' + year;
+}
+
+async function isSmgReady(page, date) {
+  if (!page.url().includes('/rooms/804/planning')) return false;
+  const list = page.locator('ol[aria-label="Lijst aan events op ' + smgDateLabel(date) + '"]');
+  try {
+    await list.waitFor({ state: 'visible', timeout: 12000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function collectWebsiteBookings(page, options = {}) {
   const records = new Map();
-  for (const month of monthList()) {
-    const url = `${WP_BASE}&nnx_month=${month}`;
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const testRef = String(options.test_booking_ref || '').trim().toUpperCase();
+  const testMonth = String(options.test_booking_month || '').trim();
+  if (testRef && !/^(NNX|HAND)-[A-Z0-9-]+$/.test(testRef)) {
+    throw new Error('De tijdelijke testreferentie is ongeldig');
+  }
+  if (testRef && !/^\d{4}-(0[1-9]|1[0-2])$/.test(testMonth)) {
+    throw new Error('De testmaand moet als JJJJ-MM zijn ingesteld');
+  }
+  const months = testRef ? [testMonth] : monthList();
+  for (const month of months) {
+    const url = WP_BASE + '&nnx_month=' + month;
+    try {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    } catch {
+      return { ready: false, state: 'VERBINDING_VERLOREN', bookings: [] };
+    }
     await page.waitForTimeout(900);
-    if (!(await isWpReady(page))) return { ready: false, bookings: [] };
+    if (!(await isWpReady(page, month))) {
+      return { ready: false, state: await pageFailureState(page), bookings: [] };
+    }
 
     const rows = await page.locator('tr').evaluateAll((els) =>
-      els.map((el) => el.innerText || '').filter((text) => /Eigen website/i.test(text) && /NNX-/i.test(text))
+      els.map((el) => el.innerText || '').filter((text) => /\b(?:NNX|HAND)-/i.test(text))
     );
     for (const text of rows) {
       const booking = parseBookingRow(text);
-      if (booking) records.set(booking.ref, booking);
+      if (!booking || !sourceMatchesBookingRow(text, booking)) continue;
+      if (testRef && booking.ref.toUpperCase() !== testRef) continue;
+      records.set(booking.ref, booking);
     }
   }
-  return { ready: true, bookings: [...records.values()] };
+  return { ready: true, bookings: [...records.values()], testRef: testRef || null };
 }
 
 async function readSmgDay(page, date) {
-  await page.goto(`${SMG_BASE}?date=${date}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  try {
+    await page.goto(SMG_BASE + '?date=' + date, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  } catch {
+    return { ready: false, state: 'VERBINDING_VERLOREN', events: [] };
+  }
   await page.waitForTimeout(700);
-  if (!(await isSmgReady(page))) return { ready: false, events: [] };
+  if (!(await isSmgReady(page, date))) {
+    return { ready: false, state: await pageFailureState(page), events: [] };
+  }
 
-  const lists = page.locator('ol[aria-label^="Lijst aan events op"]');
-  if (!(await lists.count())) return { ready: false, events: [] };
-  const events = await lists.first().locator('li').evaluateAll((els) => els.map((el) => ({
+  const list = page.locator('ol[aria-label="Lijst aan events op ' + smgDateLabel(date) + '"]');
+  if (!(await list.count())) return { ready: false, events: [] };
+  const events = await list.locator('li').evaluateAll((els) => els.map((el) => ({
     text: (el.innerText || '').trim(),
     times: [...el.querySelectorAll('time')].map((node) => (node.innerText || '').trim()),
   })));
   return { ready: true, events };
 }
 
-async function scan(wpPage, smgPage) {
-  const wp = await collectWebsiteBookings(wpPage);
-  if (!wp.ready) return { state: 'LOGIN_REQUIRED', site: 'WordPress', checked: 0, results: [] };
+function isAvailabilityEvent(event) {
+  const text = event.text || '';
+  if (/#\d+|€|\bSchoonmaak\b|\bgasten?\b/i.test(text)) return false;
+  return /^\s*(?:Vrij|Blok|wellness|beschikbaar)\b/i.test(text);
+}
+
+function absoluteEventMinutes(value, baseDate) {
+  const minute = toMinutes(value);
+  if (!Number.isFinite(minute)) return NaN;
+  const prefix = value.match(/^(maandag|dinsdag|woensdag|donderdag|vrijdag|zaterdag|zondag|ma|di|wo|do|vr|za|zo)\s+/i)?.[1];
+  if (!prefix) return minute;
+  const weekday = prefix.slice(0, 2).toLowerCase();
+  const order = { zo: 0, ma: 1, di: 2, wo: 3, do: 4, vr: 5, za: 6 };
+  const parts = baseDate.split('-').map(Number);
+  const baseDay = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2])).getUTCDay();
+  let offset = (order[weekday] - baseDay + 7) % 7;
+  if (offset > 3) offset -= 7;
+  return minute + offset * 1440;
+}
+
+function hasProtectedOverlap(events, window, ignoredEvents = []) {
+  return events.some((event) => {
+    if (ignoredEvents.includes(event) || !event.times || event.times.length < 2 || isAvailabilityEvent(event)) return false;
+    let start = absoluteEventMinutes(event.times[0], window.date);
+    let end = absoluteEventMinutes(event.times[1], window.date);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+    if (end < start) end += 1440;
+    return start < window.endMinutes && end > window.startMinutes;
+  });
+}
+
+function matchingBezet(events, booking, window) {
+  return events.filter((event) =>
+    (() => {
+      const title = (event.text || '').trim();
+      const markedRef = title.match(/^Bezet\s+\[((?:NNX|HAND)-[A-Z0-9-]+)\](?:\s+inclusief schoonmaak)?$/i)?.[1];
+      return (markedRef ? markedRef.toUpperCase() === booking.ref.toUpperCase() : /^Bezet(?:\s+inclusief schoonmaak)?$/i.test(title));
+    })() &&
+    normalizeClock(event.times[0]) === booking.start &&
+    normalizeClock(event.times[1]) === window.end
+  );
+}
+
+async function selectSmgTime(dialog, label, time, date) {
+  const control = dialog.getByRole('combobox', { name: label, exact: true });
+  const day = weekdayName(date);
+  const options = await control.locator('option').evaluateAll((els) =>
+    els.map((el) => (el.textContent || '').trim())
+  );
+  const option = options.find((text) =>
+    text.toLowerCase().startsWith(time.toLowerCase() + ' ') &&
+    text.toLowerCase().includes(day)
+  );
+  if (!option) throw new Error(label + ' ' + time + ' (' + day + ') ontbreekt in SMG');
+  await control.selectOption({ label: option });
+  const selected = (await control.locator('option:checked').textContent())?.trim() || '';
+  if (!selected.startsWith(time) || !selected.toLowerCase().includes(day)) {
+    throw new Error('SMG heeft ' + label + ' niet op ' + time + ' ingesteld');
+  }
+}
+
+async function createBezetEvent(page, booking, window) {
+  await page.goto(SMG_BASE + '?date=' + booking.date, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForTimeout(700);
+  if (!(await isSmgReady(page, booking.date))) throw new Error('SMG agenda niet beschikbaar');
+
+  await page.getByRole('button', { name: 'Nieuw event aanmaken', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Event aanmaken', exact: true });
+  await dialog.getByRole('radio', { name: 'Bezet', exact: true }).check();
+  await dialog.getByLabel('Datum', { exact: true }).fill(booking.date);
+  await selectSmgTime(dialog, 'Start tijd', booking.start, booking.date);
+  await selectSmgTime(dialog, 'Eind tijd', window.end, window.endDate);
+  await dialog.getByRole('button', { name: 'Aanmaken', exact: true }).click();
+  await dialog.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
+  await page.waitForTimeout(800);
+
+  const verify = await readSmgDay(page, booking.date);
+  if (!verify.ready) throw new Error('SMG-event aangemaakt, maar de agenda kon niet opnieuw worden gelezen');
+  const matches = matchingBezet(verify.events, booking, window);
+  if (matches.length !== 1) {
+    throw new Error('SMG bevestigde geen uniek Bezet-blok voor deze boeking');
+  }
+  return true;
+}
+
+async function readJson(file, fallback) {
+  try { return JSON.parse(await fs.readFile(file, 'utf8')); }
+  catch { return fallback; }
+}
+
+async function writeJson(file, value) {
+  const temporary = file + '.tmp';
+  await fs.writeFile(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
+  await fs.rename(temporary, file);
+}
+
+async function postDashboardWebhook(payload) {
+  const options = await readJson(OPTIONS_FILE, {});
+  const webhookId = String(options.dashboard_webhook_id || '').trim();
+  if (!webhookId) {
+    console.log('DASHBOARD_WEBHOOK_NIET_INGESTELD | Stel de lokale Home Assistant-meldingsautomatisering in.');
+    return false;
+  }
+  const response = await fetch(HOME_ASSISTANT_WEBHOOK_BASE + encodeURIComponent(webhookId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error('Home Assistant-webhook antwoordde met HTTP ' + response.status);
+  return true;
+}
+
+async function notifyOnce(states, key, state, title, message, buttonLabel = 'Agenda-check openen') {
+  if (states[key] === state) return;
+  const sent = await postDashboardWebhook({
+    notification_id: 'niiniix_' + key.replace(/[^a-zA-Z0-9_-]/g, '_'),
+    title,
+    message,
+    button_label: buttonLabel,
+    button_path: '/app/b2819da0_niiniix_agenda_check',
+  });
+  if (sent) {
+    states[key] = state;
+    await writeJson(NOTIFICATION_STATE_FILE, states);
+    console.log('DASHBOARD_MELDING | ' + state + ' | ' + key);
+  }
+}
+
+async function notifyConnection(result, states) {
+  if (result.state === 'LOGIN_REQUIRED' || result.state === 'VERBINDING_VERLOREN') {
+    const site = result.site || 'agenda';
+    const loginRequired = result.state === 'LOGIN_REQUIRED';
+    await notifyOnce(
+      states,
+      'connection_' + site,
+      'OFFLINE',
+      loginRequired ? 'Handmatig inloggen nodig' : 'Agenda-verbinding onderbroken',
+      loginRequired
+        ? 'De sessie bij ' + site + ' is verlopen. Er is geen SMG-blok geplaatst. Open de Pi-browser en log daar handmatig in. De Pi probeert het bij de volgende controle opnieuw.'
+        : 'De Pi kan ' + site + ' nu niet bereiken. Er is geen SMG-blok geplaatst. Controleer de verbinding; de Pi probeert het automatisch opnieuw bij de volgende controle.',
+      loginRequired ? (site === 'SMG' ? 'SMG-login openen' : 'Website-login openen') : 'Pi-browser openen'
+    );
+    return;
+  }
+  if (result.state === 'SCANFOUT') {
+    await notifyOnce(
+      states,
+      'connection_app',
+      'ERROR',
+      'Agenda-check heeft een fout',
+      'De Pi kon de agenda-controle niet afronden. Er is geen automatische SMG-wijziging bevestigd. Open de Pi-browser of bekijk het logboek van NiiNiiX Agenda-check.'
+    );
+    return;
+  }
+  const previous = ['WordPress', 'SMG', 'app'].filter((site) =>
+    states['connection_' + site] === 'OFFLINE' || states['connection_' + site] === 'ERROR'
+  );
+  for (const site of previous) {
+    await notifyOnce(
+      states,
+      'connection_' + site,
+      'ONLINE',
+      'Agenda-koppeling hersteld',
+      'De verbinding met ' + site + ' is hersteld. De controles en eventuele ontbrekende toekomstige SMG-blokken worden hervat.'
+    );
+  }
+}
+
+async function notifyBookingResults(results, states) {
+  for (const item of results) {
+    if (item.status === 'GESLOTEN') {
+      await notifyOnce(
+        states,
+        'booking_' + item.ref,
+        'GESLOTEN',
+        'Boeking automatisch in SMG gesloten',
+        'Boeking ' + item.ref + ' op ' + item.date + ' van ' + item.start + ' tot ' +
+          item.smgExpectedEnd + ' staat nu als Bezet in SMG, inclusief 30 minuten schoonmaaktijd.',
+        'Agenda-check openen'
+      );
+    } else if (item.status === 'OK' &&
+               states['booking_' + item.ref] &&
+               states['booking_' + item.ref] !== 'GESLOTEN' &&
+               states['booking_' + item.ref] !== 'OPGELOST') {
+      await notifyOnce(
+        states,
+        'booking_' + item.ref,
+        'OPGELOST',
+        'SMG-blokkade gecontroleerd',
+        'De afwijking bij boeking ' + item.ref + ' is opgelost. Het verwachte Bezet-blok staat nu in SMG.'
+      );
+    } else if (item.status === 'OVERLAP' ||
+               item.status === 'DUBBELE_BLOKKADE' ||
+               item.status === 'BOEKING_GEWIJZIGD' ||
+               item.status === 'SLUITEN_MISLUKT') {
+      await notifyOnce(
+        states,
+        'booking_' + item.ref,
+        item.status,
+        'SMG-tijdvak niet automatisch gesloten',
+        'Boeking ' + item.ref + ' op ' + item.date + ' van ' + item.start + ' tot ' +
+          item.smgExpectedEnd + ' vraagt controle. De app heeft bestaande SMG-events niet aangepast of verwijderd. Reden: ' +
+          item.status + '.'
+      );
+    }
+  }
+}
+
+async function scan(wpPage, smgPage, options = {}) {
+  const wp = await collectWebsiteBookings(wpPage, options);
+  if (!wp.ready) return { state: wp.state || 'VERBINDING_VERLOREN', site: 'WordPress', checked: 0, results: [] };
+  if (wp.testRef && wp.bookings.length === 0) {
+    return { state: 'TEST_REFERENCE_NOT_FOUND', site: 'WordPress', checked: 0, results: [], testRef: wp.testRef };
+  }
+
+  const today = localDateString();
+  const todayInSmg = await readSmgDay(smgPage, today);
+  if (!todayInSmg.ready) return { state: todayInSmg.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: 0, results: [] };
+
+  if (wp.bookings.length === 0) {
+    return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
+  }
+
+  const snapshot = await readJson(SNAPSHOT_FILE, { byRef: {} });
+  const previous = snapshot.byRef || {};
+  const updated = { ...previous };
+  const dayCache = new Map([[today, todayInSmg]]);
+  const results = [];
 
   const byDate = new Map();
   for (const booking of wp.bookings) {
@@ -111,78 +449,156 @@ async function scan(wpPage, smgPage) {
     byDate.get(booking.date).push(booking);
   }
 
-  const results = [];
-  if (wp.bookings.length === 0) {
-    return { state: 'GEEN_BOEKINGEN', checked: 0, missing: 0, results };
-  }
   for (const [date, bookings] of byDate) {
-    const day = await readSmgDay(smgPage, date);
-    if (!day.ready) return { state: 'LOGIN_REQUIRED', site: 'SMG', checked: results.length, results };
+    let day = dayCache.get(date);
+    if (!day) {
+      day = await readSmgDay(smgPage, date);
+      if (!day.ready) return { state: day.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: results.length, results };
+      dayCache.set(date, day);
+    }
+
     for (const booking of bookings) {
-      const expectedEnd = localTimePlusBuffer(booking.end, 30);
-      const matches = day.events.filter((event) =>
-        /^Bezet\s*$/i.test(event.text) && normalizeClock(event.times[0]) === booking.start && normalizeClock(event.times[1]) === expectedEnd
-      );
-      const startMinutes = toMinutes(booking.start);
-      const endMinutes = toMinutes(expectedEnd) + (expectedEnd < booking.start ? 24 * 60 : 0);
-      const overlapping = day.events.filter((event) => {
-        if (!event.times || event.times.length < 2 || matches.includes(event)) return false;
-        let eventStart = toMinutes(event.times[0]);
-        let eventEnd = toMinutes(event.times[1]);
-        if (!Number.isFinite(eventStart) || !Number.isFinite(eventEnd)) return false;
-        if (eventEnd < eventStart) eventEnd += 24 * 60;
-        return eventStart < endMinutes && eventEnd > startMinutes;
-      });
+      const window = expectedWindow(booking);
+      const fingerprint = bookingFingerprint(booking);
+      const priorFingerprint = previous[booking.ref];
+      const changed = Boolean(priorFingerprint && priorFingerprint !== fingerprint);
+      const matches = matchingBezet(day.events, booking, window);
+      const protectedOverlap = hasProtectedOverlap(day.events, window, matches);
       let status = 'OK';
-      if (matches.length > 1) status = 'DUBBELE_BLOKKADE';
-      else if (matches.length === 0) status = 'ONTBREEKT_OF_TIJDWIJKT_AF';
-      else if (overlapping.length > 0) status = 'OVERLAP';
+
+      if (matches.length > 1) {
+        status = 'DUBBELE_BLOKKADE';
+      } else if (changed) {
+        status = 'BOEKING_GEWIJZIGD';
+      } else if (protectedOverlap) {
+        status = 'OVERLAP';
+      } else if (matches.length === 1) {
+        status = 'OK';
+        updated[booking.ref] = fingerprint;
+      } else if (bookingIsPast(booking)) {
+        status = 'VERLEDEN_BLOK_ONTBREEKT';
+      } else {
+        try {
+          await createBezetEvent(smgPage, booking, window);
+          status = 'GESLOTEN';
+          updated[booking.ref] = fingerprint;
+          day = await readSmgDay(smgPage, date);
+          if (day.ready) dayCache.set(date, day);
+        } catch (error) {
+          status = 'SLUITEN_MISLUKT';
+          console.log('SMG_AANMAKEN_MISLUKT | ' + booking.ref + ' | ' + error.message);
+          const refreshed = await readSmgDay(smgPage, date);
+          if (refreshed.ready) {
+            day = refreshed;
+            dayCache.set(date, day);
+          }
+        }
+      }
+
       results.push({
         ref: booking.ref,
         date: booking.date,
         start: booking.start,
         bookingEnd: booking.end,
-        smgExpectedEnd: expectedEnd,
+        smgExpectedEnd: window.end,
         status,
       });
     }
   }
 
-  const issues = results.filter((item) => item.status !== 'OK').length;
-  return { state: issues ? 'ACTIE_NODIG' : 'CONTROLEKLAAR', checked: results.length, issues, results };
+  await writeJson(SNAPSHOT_FILE, { byRef: updated });
+  const issues = results.filter((item) =>
+    !['OK', 'GESLOTEN', 'VERLEDEN_BLOK_ONTBREEKT'].includes(item.status)
+  ).length;
+  return {
+    state: issues ? 'ACTIE_NODIG' : 'CONTROLEKLAAR',
+    checked: results.length,
+    issues,
+    testRef: wp.testRef || undefined,
+    results,
+  };
 }
 
-async function main() {
+async function openBrowserSession() {
+  const { chromium } = require('playwright');
   const context = await chromium.launchPersistentContext(PROFILE, {
     headless: false,
     viewport: { width: 1366, height: 860 },
     args: ['--disable-dev-shm-usage'],
   });
-  let pages = context.pages();
+  const pages = context.pages();
   const wpPage = pages[0] || await context.newPage();
+  const smgPage = pages[1] || await context.newPage();
   await wpPage.goto(WP_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
-  const smgPage = await context.newPage();
   await smgPage.goto(SMG_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
+  return { context, wpPage, smgPage };
+}
 
-  console.log('Agenda-check gestart. Log zelf in op de twee sites in het zichtbare Chromium-venster. Er worden geen agenda-wijzigingen uitgevoerd.');
+function browserSessionAlive(session) {
+  if (!session) return false;
+  try {
+    const browser = session.context.browser();
+    return !session.wpPage.isClosed() &&
+      !session.smgPage.isClosed() &&
+      (!browser || browser.isConnected());
+  } catch {
+    return false;
+  }
+}
+
+async function main() {
+  console.log('Agenda-automatisering gestart. Alleen ontbrekende toekomstige Bezet-blokken voor eigen website- en handmatige boekingen worden aangemaakt. Bestaande SMG-events en WordPress-boekingen worden niet aangepast of verwijderd. Controle elke tien minuten.');
+  const notificationStates = await readJson(NOTIFICATION_STATE_FILE, {});
+  let session = null;
+
   while (true) {
     const started = new Date().toISOString();
     try {
-      const result = await scan(wpPage, smgPage);
+      if (!browserSessionAlive(session)) {
+        if (session) await session.context.close().catch(() => {});
+        session = await openBrowserSession();
+        console.log('PI_BROWSER_OPNIEUW_VERBONDEN | Chromium-sessie geopend');
+      }
+      const options = await readJson(OPTIONS_FILE, {});
+      const result = await scan(session.wpPage, session.smgPage, options);
       const report = { checkedAt: started, ...result };
-        await fs.writeFile(STATUS_FILE, JSON.stringify(report, null, 2), { mode: 0o600 });
-      console.log(report.state + ' | ' + (report.checked || 0) + ' websiteboekingen gecontroleerd | ' + started);
+      await writeJson(STATUS_FILE, report);
+      console.log(report.state + ' | ' + (report.checked || 0) + ' boekingen gecontroleerd' +
+        (report.testRef ? ' | tijdelijke test ' + report.testRef : '') + ' | ' + started);
+      await notifyConnection(report, notificationStates);
+      await notifyBookingResults(report.results || [], notificationStates);
       for (const item of report.results || []) {
-        if (item.status !== 'OK') console.log(item.status + ' ' + item.ref + ' ' + item.date + ' ' + item.start + '-' + item.bookingEnd + '; verwacht SMG tot ' + item.smgExpectedEnd);
+        if (!['OK', 'GESLOTEN', 'VERLEDEN_BLOK_ONTBREEKT'].includes(item.status)) {
+          console.log(item.status + ' ' + item.ref + ' ' + item.date + ' ' + item.start + '-' +
+            item.bookingEnd + '; verwacht SMG tot ' + item.smgExpectedEnd);
+        } else if (item.status === 'GESLOTEN') {
+          console.log('SMG_GESLOTEN ' + item.ref + ' ' + item.date + ' ' + item.start +
+            '-' + item.smgExpectedEnd);
+        }
       }
     } catch (error) {
       console.log('SCANFOUT | ' + error.message);
+      await notifyConnection({ state: 'SCANFOUT' }, notificationStates).catch(() => {});
+      if (!browserSessionAlive(session)) session = null;
     }
     await sleep(INTERVAL_MS);
   }
 }
 
-main().catch((error) => {
-  console.error('FATAAL | ' + error.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((error) => {
+    console.error('FATAAL | ' + error.message);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  addDays,
+  expectedWindow,
+  isAvailabilityEvent,
+  isValidDate,
+  matchingBezet,
+  parseBookingRow,
+  sourceMatchesBookingRow,
+};
+

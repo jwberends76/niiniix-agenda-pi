@@ -216,7 +216,10 @@ async function readSmgDay(page, date) {
 function isAvailabilityEvent(event) {
   const text = event.text || '';
   if (/#\d+|€|\bSchoonmaak\b|\bgasten?\b/i.test(text)) return false;
-  return /^\s*(?:Vrij|Blok|wellness|beschikbaar)\b/i.test(text);
+  const label = text
+    .replace(/^\s*\d{1,2}:\d{2}\s*[–—-]\s*\d{1,2}:\d{2}\s*/, '')
+    .trim();
+  return /^(?:Vrij|Blok|wellness|beschikbaar|Early bird deal|Extra lang genieten|\d+(?:[,.]\d+)?\s*uur\s+wellness)\b/i.test(label);
 }
 
 function absoluteEventMinutes(value, baseDate) {

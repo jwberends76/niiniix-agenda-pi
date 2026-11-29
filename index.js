@@ -157,6 +157,30 @@ async function isSmgReady(page, date) {
   }
 }
 
+async function smgDomDiagnostics(page) {
+  return page.evaluate(() => {
+    const selectors = [
+      'ol[aria-label]', 'ul[aria-label]', '[data-date]', '[role="grid"]',
+      '.fc-event', '.fc-daygrid-event', '.fc-daygrid-event-harness',
+      '.fc-list-event', '[class*="event"]', '[class*="calendar"]',
+      '[class*="day"]', 'table',
+    ];
+    const counts = Object.fromEntries(selectors.map((selector) => [
+      selector, document.querySelectorAll(selector).length,
+    ]));
+    const samples = [...document.querySelectorAll(
+      '[data-date], .fc-event, .fc-daygrid-event, .fc-list-event, [class*="event"]'
+    )].slice(0, 12).map((element) => ({
+      tag: element.tagName.toLowerCase(),
+      className: typeof element.className === 'string'
+        ? element.className.slice(0, 160)
+        : String(element.className?.baseVal || '').slice(0, 160),
+      date: element.getAttribute('data-date') || '',
+    }));
+    return { counts, samples };
+  });
+}
+
 async function collectWebsiteBookings(page, options = {}) {
   const records = new Map();
   const testRef = String(options.test_booking_ref || '').trim().toUpperCase();
@@ -213,6 +237,8 @@ async function readSmgDay(page, date) {
     ).catch(() => []);
     console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
       ' | eventlijsten=' + JSON.stringify(labels));
+    const diagnostics = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
+    console.log('SMG_DOM_DIAG | ' + JSON.stringify(diagnostics));
     return { ready: false, state, events: [] };
   }
 

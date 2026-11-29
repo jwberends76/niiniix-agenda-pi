@@ -207,8 +207,29 @@ async function readSmgCalendarThroughCdp(page) {
   });
   const dates = new Set();
   const events = [];
+  const tableSamples = [];
+  const cellSamples = [];
+  const classSamples = [];
   let tableCount = 0;
   let dayCellCount = 0;
+
+  const summarizeNode = (node) => {
+    const attributes = [];
+    const rawAttributes = node.attributes || [];
+    for (let index = 0; index < rawAttributes.length; index += 2) {
+      const name = String(rawAttributes[index] || '');
+      if (name === 'class' || name === 'id' || name === 'role' || name === 'title' ||
+          name === 'aria-label' || name.startsWith('data-')) {
+        attributes.push([name, String(rawAttributes[index + 1] || '').slice(0, 100)]);
+      }
+    }
+    return {
+      nodeName: String(node.nodeName || ''),
+      attributes,
+      text: cdpTextContent(node).replace(/\s+/g, ' ').trim().slice(0, 180),
+      children: (node.children || []).slice(0, 6).map((child) => String(child.nodeName || '')),
+    };
+  };
 
   const visit = (node, inheritedDate = '') => {
     const nodeName = String(node.nodeName || '').toUpperCase();
@@ -217,13 +238,21 @@ async function readSmgCalendarThroughCdp(page) {
     const dateMatch = rawDate.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
     const nodeDate = dateMatch?.[1] || inheritedDate;
     if (nodeDate) dates.add(nodeDate);
-    if (nodeName === 'TABLE') tableCount += 1;
+    if (nodeName === 'TABLE') {
+      tableCount += 1;
+      if (tableSamples.length < 4) tableSamples.push(summarizeNode(node));
+    }
     if ((nodeName === 'TD' || nodeName === 'TH') &&
         (cdpAttribute(node, 'data-date') || /^\d{1,2}$/.test(cdpTextContent(node).trim()))) {
       dayCellCount += 1;
+      if (cellSamples.length < 12) cellSamples.push(summarizeNode(node));
     }
 
     const lowerClass = className.toLowerCase();
+    if (className && /fc|event|booking|calendar|day|resource/i.test(className) &&
+        classSamples.length < 24) {
+      classSamples.push(summarizeNode(node));
+    }
     const isEvent = /(^|\s)(fc-daygrid-event|fc-event|fc-list-event)(\s|$)/i.test(className) ||
       Boolean(cdpAttribute(node, 'data-event-id') || cdpAttribute(node, 'data-booking-id')) ||
       /booking-event|agenda-event|calendar-event/i.test(lowerClass);
@@ -267,6 +296,7 @@ async function readSmgCalendarThroughCdp(page) {
     dates: [...dates],
     events: uniqueEvents,
     unmappedEventCount: uniqueEvents.filter((event) => !event.date).length,
+    samples: { tableSamples, cellSamples, classSamples },
   };
 }
 
@@ -484,6 +514,7 @@ async function smgDomDiagnostics(page) {
       dateCount: calendar.dates.length,
       eventCount: calendar.events.length,
       unmappedEventCount: calendar.unmappedEventCount,
+      samples: calendar.samples,
     };
   } catch (error) {
     closedShadow = { error: error.message };

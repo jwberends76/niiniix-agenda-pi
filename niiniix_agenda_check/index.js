@@ -214,7 +214,7 @@ async function readSmgCalendarThroughCdp(page) {
   const { root } = await session.send('DOM.getDocument', { depth: 0, pierce: true });
   const { nodeIds = [] } = await session.send('DOM.querySelectorAll', {
     nodeId: root.nodeId,
-    selector: '.smg-calendar',
+    selector: '.smg-calendar, #room-calendar',
   });
   const dates = new Set();
   const events = [];
@@ -378,7 +378,7 @@ async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
   const visible = await frame.evaluate(({ targetDate, month }) => {
     const normalize = (value) => String(value || '').replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
     const headers = [...document.querySelectorAll('#calendar-header')].map((element) => normalize(element.textContent));
-    const hosts = [...document.querySelectorAll('.smg-calendar')];
+    const hosts = [...document.querySelectorAll('.smg-calendar, #room-calendar')];
     return {
       monthMatches: headers.includes(month),
       calendarHostCount: hosts.length,
@@ -389,7 +389,7 @@ async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
     calendar = await readSmgCalendarThroughCdp(frame.page());
   } catch {
     calendar = await frame.evaluate(() => {
-      const hosts = [...document.querySelectorAll('.smg-calendar')];
+      const hosts = [...document.querySelectorAll('.smg-calendar, #room-calendar')];
       const tables = hosts.flatMap((host) => [...(host.shadowRoot?.querySelectorAll('table') || [])]);
       const dates = new Set(tables.flatMap((table) => [...table.querySelectorAll('[data-date]')]
         .map((cell) => cell.getAttribute('data-date') || '')
@@ -473,7 +473,7 @@ async function smgDomDiagnostics(page) {
     const counts = Object.fromEntries(selectors.map((selector) => [
       selector, document.querySelectorAll(selector).length,
     ]));
-    const shadowHosts = [...document.querySelectorAll('.smg-calendar')];
+    const shadowHosts = [...document.querySelectorAll('.smg-calendar, #room-calendar')];
     const shadowRoots = shadowHosts.map((host) => host.shadowRoot).filter(Boolean);
     const shadowSelectors = [
       'td.fc-daygrid-day[data-date]', '.fc-daygrid-event', '.fc-daygrid-event-harness',
@@ -543,7 +543,7 @@ async function smgDomDiagnostics(page) {
     try {
       const url = new URL(frame.url());
       const details = await frame.evaluate(() => {
-        const hosts = [...document.querySelectorAll('.smg-calendar')];
+        const hosts = [...document.querySelectorAll('.smg-calendar, #room-calendar')];
         const tables = [...document.querySelectorAll('.smg-calendar table, #room-calendar table')];
         const eventSelectors = [
           '.fc-daygrid-event', '.fc-event', '.fc-list-event', '[data-event-id]',
@@ -650,7 +650,7 @@ async function readSmgDay(page, date) {
     const title = await page.title().catch(() => '');
     console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
       ' | FullCalendar-events=' + await page.evaluate(() =>
-        [...document.querySelectorAll('.smg-calendar')]
+        [...document.querySelectorAll('.smg-calendar, #room-calendar')]
           .reduce((total, host) => total + (host.shadowRoot?.querySelectorAll('.fc-daygrid-event').length || 0), 0)
       ).catch(() => 0));
     const diagnostics = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));

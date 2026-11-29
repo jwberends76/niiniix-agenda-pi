@@ -1018,6 +1018,15 @@ async function scan(wpPage, smgPage, options = {}) {
     return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
   }
 
+  // WP month views can include archived rows; ignore bookings outside the three-month scan window.
+  const monthsToCheck = new Set(monthList());
+  const bookingsToCheck = wp.testRef ? wp.bookings : wp.bookings.filter((booking) =>
+    monthsToCheck.has(booking.date.slice(0, 7)) && !bookingIsPast(booking)
+  );
+  if (bookingsToCheck.length === 0) {
+    return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
+  }
+
   const snapshot = await readJson(SNAPSHOT_FILE, { byRef: {} });
   const previous = snapshot.byRef || {};
   const updated = { ...previous };
@@ -1025,7 +1034,7 @@ async function scan(wpPage, smgPage, options = {}) {
   const results = [];
 
   const byDate = new Map();
-  for (const booking of wp.bookings) {
+  for (const booking of bookingsToCheck) {
     if (!byDate.has(booking.date)) byDate.set(booking.date, []);
     byDate.get(booking.date).push(booking);
   }

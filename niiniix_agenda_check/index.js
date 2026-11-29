@@ -840,7 +840,7 @@ async function createBezetEvent(page, booking, window) {
   );
   const visibleFields = dialog.locator('input:visible');
   const visibleFieldCount = await visibleFields.count();
-  if (visibleFieldCount !== 3) {
+  if (visibleFieldCount !== 5) {
     throw new Error('SMG toonde ' + visibleFieldCount + ' zichtbare invoervelden; prijs niet veilig herkend');
   }
   await visibleFields.last().fill('0');

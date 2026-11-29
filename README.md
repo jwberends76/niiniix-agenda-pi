@@ -10,7 +10,7 @@ Home Assistant-app voor de Raspberry Pi 4. De app gebruikt een blijvende Chromiu
 - Een bestaand passend Bezet-event wordt herkend en niet dubbel aangemaakt.
 - Bij een ander boekingsblok, een gewijzigde boeking of een onduidelijke overlap maakt de app niets aan en waarschuwt hij.
 - De app wijzigt of verwijdert geen bestaande SMG-events en verandert geen WordPress-boekingen.
-- Als WordPress of SMG uitlogt of niet bereikbaar is, plaatst de app geen blok. Hij meldt de storing op het Home Assistant-dashboard en probeert het bij de volgende controle opnieuw.
+- Als WordPress of SMG uitlogt of niet bereikbaar is, plaatst de app geen blok. Hij meldt de storing op het Home Assistant-dashboard en probeert na 1, 2, 4 en 8 minuten opnieuw; daarna maximaal elke tien minuten. Na herstel gaat het normale controle-interval van tien minuten weer lopen.
 - Bij een geslaagde automatische sluiting verschijnt ook een dashboardmelding.
 
 ## Een afgeschermde test uitvoeren

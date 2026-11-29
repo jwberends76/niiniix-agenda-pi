@@ -9,7 +9,8 @@ const SNAPSHOT_FILE = '/data/booking-snapshot.json';
 const NOTIFICATION_STATE_FILE = '/data/notification-state.json';
 const INTERVAL_MS = 10 * 60 * 1000;
 const HORIZON_MONTHS = 3;
-const HOME_ASSISTANT_WEBHOOK_BASE = 'http://homeassistant:8123/api/webhook/';
+const HOME_ASSISTANT_WEBHOOK_BASE = 'http://supervisor/core/api/webhook/';
+const HOME_ASSISTANT_DIRECT_WEBHOOK_BASE = 'http://homeassistant:8123/api/webhook/';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pad = (n) => String(n).padStart(2, '0');
@@ -161,26 +162,92 @@ async function isSmgReady(page, date) {
   const expectedMonth = new Intl.DateTimeFormat('nl-NL', {
     timeZone: 'Europe/Amsterdam', month: 'long', year: 'numeric',
   }).format(new Date(date + 'T12:00:00Z')).replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-  try {
-    await page.waitForFunction(({ expectedMonth: month, date: targetDate }) => {
-      const header = (document.querySelector('#calendar-header')?.textContent || '')
-        .replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-      const roots = [...document.querySelectorAll('.smg-calendar')]
-        .map((host) => host.shadowRoot)
-        .filter(Boolean);
-      const days = roots.flatMap((root) => [...root.querySelectorAll('td.fc-daygrid-day[data-date]')]);
-      const events = roots.flatMap((root) => [...root.querySelectorAll('.fc-daygrid-event')]);
-      const hasTargetDay = days.some((day) => day.getAttribute('data-date') === targetDate);
-      return header === month && roots.length > 0 && days.length >= 28 && hasTargetDay && events.length > 0;
-    }, { expectedMonth, date }, { timeout: 15000 });
-    return true;
-  } catch {
-    return false;
+  const targetDay = Number(date.slice(-2));
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    const frames = await Promise.all(page.frames().map((frame) =>
+      inspectSmgCalendarFrame(frame, date, expectedMonth).catch(() => null)
+    ));
+    if (frames.some((frame) => frame?.monthMatches && frame.hasTargetDay &&
+        frame.calendarHostCount > 0 && frame.eventCount > 0 && frame.unmappedEventCount === 0 &&
+        targetDay >= 1 && targetDay <= 31)) return true;
+    await page.waitForTimeout(300);
   }
+  return false;
+}
+
+async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
+  return frame.evaluate(({ targetDate, month }) => {
+    const normalize = (value) => String(value || '').replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const headers = [...document.querySelectorAll('#calendar-header')].map((element) => normalize(element.textContent));
+    const hosts = [...document.querySelectorAll('.smg-calendar')];
+    const tables = [...document.querySelectorAll('.smg-calendar table, #room-calendar table')];
+    const dayCells = tables.flatMap((table) => [...table.querySelectorAll('td, th')]);
+    const dayNumbers = dayCells.map((cell) => (cell.textContent || '').trim())
+      .filter((value) => /^\d{1,2}$/.test(value)).map(Number);
+    const selectors = [
+      '.fc-daygrid-event', '.fc-event', '.fc-list-event', '[data-event-id]',
+      '[data-booking-id]', '[class*="booking-event" i]', '[class*="agenda-event" i]',
+      '[class*="calendar-event" i]',
+    ];
+    const elements = new Set();
+    const roots = hosts.map((host) => host.shadowRoot).filter(Boolean);
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) elements.add(element);
+      for (const root of roots) for (const element of root.querySelectorAll(selector)) elements.add(element);
+    }
+    const events = [...elements].map((element) => {
+      let dateElement = element;
+      while (dateElement && !dateElement.matches?.('[data-date]')) dateElement = dateElement.parentElement;
+      const rawDate = dateElement?.getAttribute('data-date') || element.getAttribute('data-date') ||
+        element.getAttribute('data-start') || element.getAttribute('data-start-date') || '';
+      const label = [element.innerText, element.textContent, element.getAttribute('aria-label'),
+        element.getAttribute('title')].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+      const dateMatch = String(rawDate).match(/\b(20\d{2}-\d{2}-\d{2})\b/) ||
+        label.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+      return {
+        date: dateMatch?.[1] || '',
+        text: label,
+        ariaLabel: element.getAttribute('aria-label') || '',
+        title: element.getAttribute('title') || '',
+      };
+    }).filter((event) => event.text || event.ariaLabel || event.title);
+    return {
+      monthMatches: headers.includes(month),
+      hasTargetDay: dayNumbers.includes(Number(targetDate.slice(-2))),
+      calendarHostCount: hosts.length,
+      tableCount: tables.length,
+      dayCellCount: dayNumbers.length,
+      eventCount: events.length,
+      unmappedEventCount: events.filter((event) => !event.date).length,
+      events,
+    };
+  }, { targetDate: date, month: expectedMonth });
+}
+
+async function readSmgCalendarEvents(page, date) {
+  const expectedMonth = new Intl.DateTimeFormat('nl-NL', {
+    timeZone: 'Europe/Amsterdam', month: 'long', year: 'numeric',
+  }).format(new Date(date + 'T12:00:00Z')).replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const frames = await Promise.all(page.frames().map((frame) =>
+    inspectSmgCalendarFrame(frame, date, expectedMonth).catch(() => null)
+  ));
+  const matchingFrames = frames.filter((frame) => frame?.monthMatches && frame.hasTargetDay &&
+    frame.calendarHostCount > 0);
+  const eventFrames = matchingFrames.filter((frame) => frame.eventCount > 0);
+  if (!matchingFrames.length || !eventFrames.length ||
+      matchingFrames.some((frame) => frame.eventCount > 0 && frame.unmappedEventCount > 0)) {
+    return { ready: false, events: [], frameCount: frames.length };
+  }
+  const events = eventFrames.flatMap((frame) => frame.events);
+  const unique = [...new Map(events.map((event) => [
+    [event.date, event.text, event.ariaLabel, event.title].join('|'), event,
+  ])).values()];
+  return { ready: true, events: unique, frameCount: frames.length };
 }
 
 async function smgDomDiagnostics(page) {
-  return page.evaluate(() => {
+  const documentDiagnostics = await page.evaluate(() => {
     const selectors = [
       'ol[aria-label]', 'ul[aria-label]', '[data-date]', '[role="grid"]',
       '.fc-event', '.fc-daygrid-event', '.fc-daygrid-event-harness',
@@ -256,6 +323,46 @@ async function smgDomDiagnostics(page) {
       fcEvents,
     };
   });
+  const frames = await Promise.all(page.frames().map(async (frame) => {
+    try {
+      const url = new URL(frame.url());
+      const details = await frame.evaluate(() => {
+        const hosts = [...document.querySelectorAll('.smg-calendar')];
+        const tables = [...document.querySelectorAll('.smg-calendar table, #room-calendar table')];
+        const eventSelectors = [
+          '.fc-daygrid-event', '.fc-event', '.fc-list-event', '[data-event-id]',
+          '[data-booking-id]', '[class*="booking-event" i]', '[class*="agenda-event" i]',
+          '[class*="calendar-event" i]',
+        ];
+        const eventCounts = Object.fromEntries(eventSelectors.map((selector) => [
+          selector, document.querySelectorAll(selector).length + hosts.reduce((total, host) =>
+            total + (host.shadowRoot?.querySelectorAll(selector).length || 0), 0),
+        ]));
+        const classes = [...document.querySelectorAll('body *')]
+          .map((element) => typeof element.className === 'string'
+            ? element.className : String(element.className?.baseVal || ''))
+          .filter((value) => /event|booking|appointment|calendar/i.test(value))
+          .slice(0, 40);
+        return {
+          title: document.title,
+          calendarHostCount: hosts.length,
+          tableCount: tables.length,
+          dayCellCount: tables.reduce((total, table) => total + table.querySelectorAll('td, th').length, 0),
+          iframeCount: document.querySelectorAll('iframe').length,
+          eventCounts,
+          matchingClasses: [...new Set(classes)],
+          resourcePaths: performance.getEntriesByType('resource')
+            .map((entry) => { try { return new URL(entry.name).pathname; } catch { return ''; } })
+            .filter((path) => /calendar|booking|event|room/i.test(path))
+            .slice(0, 30),
+        };
+      });
+      return { url: url.origin + url.pathname, ...details };
+    } catch (error) {
+      return { url: frame.url().split('?')[0], error: error.message };
+    }
+  }));
+  return { ...documentDiagnostics, frames };
 }
 
 async function collectWebsiteBookings(page, options = {}) {
@@ -320,25 +427,15 @@ async function readSmgDay(page, date) {
     return { ready: false, state, events: [] };
   }
 
-  const calendarEvents = await page.evaluate(() => {
-    const roots = [...document.querySelectorAll('.smg-calendar')]
-      .map((host) => host.shadowRoot)
-      .filter(Boolean);
-    return roots.flatMap((root) => [...root.querySelectorAll('.fc-daygrid-event')].map((element) => {
-      const cell = element.closest('td.fc-daygrid-day[data-date]');
-      return {
-        date: cell?.getAttribute('data-date') || '',
-        text: (element.innerText || '').replace(/\s+/g, ' ').trim(),
-        ariaLabel: element.getAttribute('aria-label') || '',
-        title: element.getAttribute('title') || '',
-        href: element.getAttribute('href') || '',
-      };
+  const calendar = await readSmgCalendarEvents(page, date);
+  if (!calendar.ready) {
+    console.log('SMG_EVENTBRON_NIET_KLAAR | ' + date + ' | ' + JSON.stringify({
+      frames: calendar.frameCount,
+      diagnostics: await smgDomDiagnostics(page).catch((error) => ({ error: error.message })),
     }));
-  });
-  const uniqueCalendarEvents = [...new Map(calendarEvents.map((event) => [
-    [event.date, event.text, event.ariaLabel, event.title].join('|'), event,
-  ])).values()];
-  const events = inferSmgEventEnds(uniqueCalendarEvents
+    return { ready: false, state: 'VERBINDING_VERLOREN', events: [] };
+  }
+  const events = inferSmgEventEnds(calendar.events
     .filter((event) => event.date === date)
     .map((event) => ({
       ...event,
@@ -469,20 +566,42 @@ async function postDashboardWebhook(payload) {
     console.log('DASHBOARD_WEBHOOK_NIET_INGESTELD | Stel de lokale Home Assistant-meldingsautomatisering in.');
     return false;
   }
-  let response;
-  try {
-    response = await fetch(HOME_ASSISTANT_WEBHOOK_BASE + encodeURIComponent(webhookId), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5000),
-    });
-  } catch (error) {
-    const cause = error.cause?.message || error.cause?.code || error.message;
-    throw new Error('Home Assistant-webhook niet bereikbaar: ' + cause);
+  const body = JSON.stringify(payload);
+  const token = String(process.env.SUPERVISOR_TOKEN || '').trim();
+  const attempts = [];
+  const endpoints = [];
+  if (token) endpoints.push({
+    name: 'Supervisor-Core-proxy',
+    url: HOME_ASSISTANT_WEBHOOK_BASE + encodeURIComponent(webhookId),
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  endpoints.push({
+    name: 'Home-Assistant-direct',
+    url: HOME_ASSISTANT_DIRECT_WEBHOOK_BASE + encodeURIComponent(webhookId),
+    headers: {},
+  });
+
+  for (const endpoint of endpoints) {
+    let response;
+    try {
+      response = await fetch(endpoint.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...endpoint.headers },
+        body,
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (error) {
+      const code = error.cause?.code || '';
+      const cause = error.cause?.message || code || error.message;
+      attempts.push(endpoint.name + ': ' + cause);
+      if (code === 'ECONNREFUSED' || code === 'ENOTFOUND') continue;
+      throw new Error('Home Assistant-webhook niet bereikbaar: ' + attempts.join('; '));
+    }
+    if (response.ok) return true;
+    attempts.push(endpoint.name + ': HTTP ' + response.status);
+    if (![400, 401, 403, 404, 405].includes(response.status)) break;
   }
-  if (!response.ok) throw new Error('Home Assistant-webhook antwoordde met HTTP ' + response.status);
-  return true;
+  throw new Error('Home Assistant-webhook niet bereikbaar: ' + attempts.join('; '));
 }
 
 async function notifyOnce(states, key, state, title, message, buttonLabel = 'Agenda-check openen') {
@@ -709,9 +828,11 @@ async function main() {
   console.log('Agenda-automatisering gestart. Alleen ontbrekende toekomstige Bezet-blokken voor eigen website- en handmatige boekingen worden aangemaakt. Bestaande SMG-events en WordPress-boekingen worden niet aangepast of verwijderd. Controle elke tien minuten.');
   const notificationStates = await readJson(NOTIFICATION_STATE_FILE, {});
   let session = null;
+  let retryDelay = 60 * 1000;
 
   while (true) {
     const started = new Date().toISOString();
+    let retrySoon = false;
     try {
       if (!browserSessionAlive(session)) {
         if (session) await session.context.close().catch(() => {});
@@ -731,6 +852,13 @@ async function main() {
       await notifyBookingResults(report.results || [], notificationStates).catch((error) =>
         console.log('DASHBOARD_MELDING_MISLUKT | ' + error.message)
       );
+      const connectionLost = ['LOGIN_REQUIRED', 'VERBINDING_VERLOREN', 'SCANFOUT'].includes(report.state);
+      if (connectionLost) {
+        retrySoon = true;
+        console.log('OPNIEUW_PROBEREN | volgende poging over ' + Math.round(retryDelay / 1000) + ' seconden');
+      } else {
+        retryDelay = 60 * 1000;
+      }
       for (const item of report.results || []) {
         if (!['OK', 'GESLOTEN', 'VERLEDEN_BLOK_ONTBREEKT'].includes(item.status)) {
           console.log(item.status + ' ' + item.ref + ' ' + item.date + ' ' + item.start + '-' +
@@ -741,13 +869,21 @@ async function main() {
         }
       }
     } catch (error) {
+      retrySoon = true;
       console.log('SCANFOUT | ' + error.message);
       await notifyConnection({ state: 'SCANFOUT' }, notificationStates).catch((notifyError) =>
         console.log('DASHBOARD_MELDING_MISLUKT | ' + notifyError.message)
       );
       if (!browserSessionAlive(session)) session = null;
+      console.log('OPNIEUW_PROBEREN | volgende poging over ' + Math.round(retryDelay / 1000) + ' seconden');
     }
-    await sleep(INTERVAL_MS);
+    if (retrySoon) {
+      await sleep(retryDelay);
+      retryDelay = Math.min(retryDelay * 2, INTERVAL_MS);
+    } else {
+      retryDelay = 60 * 1000;
+      await sleep(INTERVAL_MS);
+    }
   }
 }
 

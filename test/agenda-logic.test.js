@@ -59,6 +59,13 @@ test('treats SMG availability blocks as available and bookings as protected', ()
   assert.equal(isAvailabilityEvent({ text: 'Bezet [HAND-ABC123] inclusief schoonmaak' }), false);
 });
 
+test('recognizes SMG wellness offers with a leading time range as availability', () => {
+  assert.equal(isAvailabilityEvent({ text: '09:00 – 11:30Early bird deal: 2,5 uur wellness' }), true);
+  assert.equal(isAvailabilityEvent({ text: '12:00 – 14:30 2,5 uur wellness' }), true);
+  assert.equal(isAvailabilityEvent({ text: '16:30 – 21:30Extra lang genieten: 5 uur wellness' }), true);
+  assert.equal(isAvailabilityEvent({ text: '12:00 – 14:30Bezet' }), false);
+});
+
 test('matches a marked SMG block only to its own WordPress reference', () => {
   const booking = { ref: 'HAND-ABC123', start: '12:00' };
   const window = { end: '14:30' };

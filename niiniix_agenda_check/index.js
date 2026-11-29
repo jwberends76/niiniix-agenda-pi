@@ -838,7 +838,12 @@ async function createBezetEvent(page, booking, window) {
   await dialog.getByLabel('Beschrijving').fill(
     'Bezet [' + booking.ref + '] inclusief schoonmaak'
   );
-  await dialog.getByLabel('Prijs').fill('0');
+  const visibleFields = dialog.locator('input:visible');
+  const visibleFieldCount = await visibleFields.count();
+  if (visibleFieldCount !== 3) {
+    throw new Error('SMG toonde ' + visibleFieldCount + ' zichtbare invoervelden; prijs niet veilig herkend');
+  }
+  await visibleFields.last().fill('0');
   await dialog.getByRole('button', { name: 'Aanmaken', exact: true }).click();
   await dialog.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
   await page.waitForTimeout(800);

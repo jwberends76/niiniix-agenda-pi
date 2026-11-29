@@ -1,8 +1,8 @@
 name: "NiiNiiX Agenda-check"
-version: "0.2.1"
+version: "0.3.1"
 slug: "niiniix_agenda_check"
 description: "Sluit toekomstige website- en handmatige boekingen in SMG en meldt de uitkomst op het Home Assistant-dashboard."
-url: "https://github.com/jwberends76/niiniix-agenda-pi/tree/main/niiniix_agenda_check"
+url: "https://github.com/jwberends76/niiniix-agenda-pi"
 arch:
   - aarch64
 machine:

@@ -165,10 +165,13 @@ async function isSmgReady(page, date) {
     await page.waitForFunction(({ expectedMonth: month, date: targetDate }) => {
       const header = (document.querySelector('#calendar-header')?.textContent || '')
         .replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-      const days = [...document.querySelectorAll('td.fc-daygrid-day[data-date]')];
+      const roots = [...document.querySelectorAll('.smg-calendar')]
+        .map((host) => host.shadowRoot)
+        .filter(Boolean);
+      const days = roots.flatMap((root) => [...root.querySelectorAll('td.fc-daygrid-day[data-date]')]);
+      const events = roots.flatMap((root) => [...root.querySelectorAll('.fc-daygrid-event')]);
       const hasTargetDay = days.some((day) => day.getAttribute('data-date') === targetDate);
-      return header === month && days.length >= 28 && hasTargetDay &&
-        document.querySelectorAll('.fc-daygrid-event').length > 0;
+      return header === month && roots.length > 0 && days.length >= 28 && hasTargetDay && events.length > 0;
     }, { expectedMonth, date }, { timeout: 15000 });
     return true;
   } catch {
@@ -186,6 +189,15 @@ async function smgDomDiagnostics(page) {
     ];
     const counts = Object.fromEntries(selectors.map((selector) => [
       selector, document.querySelectorAll(selector).length,
+    ]));
+    const shadowHosts = [...document.querySelectorAll('.smg-calendar')];
+    const shadowRoots = shadowHosts.map((host) => host.shadowRoot).filter(Boolean);
+    const shadowSelectors = [
+      'td.fc-daygrid-day[data-date]', '.fc-daygrid-event', '.fc-daygrid-event-harness',
+      '.fc-event-time', '.fc-event-title', 'table',
+    ];
+    const shadowCounts = Object.fromEntries(shadowSelectors.map((selector) => [
+      selector, shadowRoots.reduce((total, root) => total + root.querySelectorAll(selector).length, 0),
     ]));
     const classText = (element) => typeof element.className === 'string'
       ? element.className.slice(0, 160)
@@ -219,7 +231,8 @@ async function smgDomDiagnostics(page) {
         parentClass: element.parentElement ? classText(element.parentElement) : '',
         parentText: (element.parentElement?.innerText || '').trim().slice(0, 240),
       }));
-    const fcEvents = [...document.querySelectorAll('.fc-daygrid-event')].slice(0, 30).map((element) => {
+    const fcEvents = shadowRoots.flatMap((root) => [...root.querySelectorAll('.fc-daygrid-event')])
+      .slice(0, 30).map((element) => {
       const cell = element.closest('td.fc-daygrid-day[data-date]');
       return {
         date: cell?.getAttribute('data-date') || '',
@@ -232,6 +245,9 @@ async function smgDomDiagnostics(page) {
     });
     return {
       counts,
+      shadowHostCount: shadowHosts.length,
+      openShadowRootCount: shadowRoots.length,
+      shadowCounts,
       title: document.title,
       bodyText: (document.body?.innerText || '').slice(0, 1800),
       tables,
@@ -295,26 +311,34 @@ async function readSmgDay(page, date) {
     const state = pageState === 'LOGIN_REQUIRED' ? pageState : 'VERBINDING_VERLOREN';
     const title = await page.title().catch(() => '');
     console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
-      ' | FullCalendar-events=' + await page.locator('.fc-daygrid-event').count().catch(() => 0));
+      ' | FullCalendar-events=' + await page.evaluate(() =>
+        [...document.querySelectorAll('.smg-calendar')]
+          .reduce((total, host) => total + (host.shadowRoot?.querySelectorAll('.fc-daygrid-event').length || 0), 0)
+      ).catch(() => 0));
     const diagnostics = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
     console.log('SMG_DOM_DIAG | ' + JSON.stringify(diagnostics));
     return { ready: false, state, events: [] };
   }
 
-  const calendarEvents = await page.locator('.fc-daygrid-event').evaluateAll((elements) =>
-    elements.map((element) => {
+  const calendarEvents = await page.evaluate(() => {
+    const roots = [...document.querySelectorAll('.smg-calendar')]
+      .map((host) => host.shadowRoot)
+      .filter(Boolean);
+    return roots.flatMap((root) => [...root.querySelectorAll('.fc-daygrid-event')].map((element) => {
       const cell = element.closest('td.fc-daygrid-day[data-date]');
-      const text = (element.innerText || '').replace(/\s+/g, ' ').trim();
       return {
         date: cell?.getAttribute('data-date') || '',
-        text,
+        text: (element.innerText || '').replace(/\s+/g, ' ').trim(),
         ariaLabel: element.getAttribute('aria-label') || '',
         title: element.getAttribute('title') || '',
         href: element.getAttribute('href') || '',
       };
-    })
-  );
-  const events = inferSmgEventEnds(calendarEvents
+    }));
+  });
+  const uniqueCalendarEvents = [...new Map(calendarEvents.map((event) => [
+    [event.date, event.text, event.ariaLabel, event.title].join('|'), event,
+  ])).values()];
+  const events = inferSmgEventEnds(uniqueCalendarEvents
     .filter((event) => event.date === date)
     .map((event) => ({
       ...event,

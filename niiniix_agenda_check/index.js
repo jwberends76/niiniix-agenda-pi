@@ -179,6 +179,7 @@ async function isSmgReady(page, date) {
   console.log('SMG_KALENDER_NIET_GEREED | ' + date + ' | ' + JSON.stringify(lastFrames.map((frame) => ({
     headers: frame.headers,
     monthMatches: frame.monthMatches,
+    dataMonthMatches: frame.dataMonthMatches,
     hasTargetDay: frame.hasTargetDay,
     calendarHostCount: frame.calendarHostCount,
     tableCount: frame.tableCount,
@@ -445,8 +446,11 @@ async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
       };
     });
   }
+  const dataMonthMatches = calendar.dates.some((value) => value.startsWith(date.slice(0, 7)));
   return {
     ...visible,
+    dataMonthMatches,
+    monthMatches: visible.monthMatches || dataMonthMatches,
     hasTargetDay: calendar.dates.includes(date),
     calendarHostCount: Math.max(visible.calendarHostCount, calendar.hostCount),
     tableCount: calendar.tableCount,

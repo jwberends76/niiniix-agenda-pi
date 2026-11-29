@@ -165,15 +165,29 @@ async function isSmgReady(page, date) {
   }).format(new Date(date + 'T12:00:00Z')).replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   const targetDay = Number(date.slice(-2));
   const deadline = Date.now() + 15000;
+  let lastFrames = [];
   while (Date.now() < deadline) {
     const frames = await Promise.all(page.frames().map((frame) =>
       inspectSmgCalendarFrame(frame, date, expectedMonth).catch(() => null)
     ));
+    lastFrames = frames.filter(Boolean);
     if (frames.some((frame) => frame?.monthMatches && frame.hasTargetDay &&
         frame.calendarHostCount > 0 && frame.eventCount > 0 && frame.unmappedEventCount === 0 &&
         targetDay >= 1 && targetDay <= 31)) return true;
     await page.waitForTimeout(300);
   }
+  console.log('SMG_KALENDER_NIET_GEREED | ' + date + ' | ' + JSON.stringify(lastFrames.map((frame) => ({
+    headers: frame.headers,
+    monthMatches: frame.monthMatches,
+    hasTargetDay: frame.hasTargetDay,
+    calendarHostCount: frame.calendarHostCount,
+    tableCount: frame.tableCount,
+    dayCellCount: frame.dayCellCount,
+    dateSamples: frame.dates,
+    eventCount: frame.eventCount,
+    unmappedEventCount: frame.unmappedEventCount,
+    cdpAvailable: frame.cdpAvailable,
+  }))));
   return false;
 }
 
@@ -289,7 +303,8 @@ async function readSmgCalendarThroughCdp(page) {
     const className = cdpAttribute(node, 'class');
     const rawDate = cdpAttribute(node, 'data-date') || inheritedDate;
     const dateMatch = rawDate.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-    const nodeDate = dateMatch?.[1] || inheritedDate;
+    const ariaDate = smgDateFromAriaLabel(cdpAttribute(node, 'aria-label'));
+    const nodeDate = dateMatch?.[1] || ariaDate || inheritedDate;
     if (nodeDate) dates.add(nodeDate);
     if (nodeName === 'TABLE') {
       tableCount += 1;
@@ -332,7 +347,8 @@ async function readSmgCalendarThroughCdp(page) {
       const ariaLabel = cdpAttribute(node, 'aria-label');
       const title = cdpAttribute(node, 'title');
       const eventDate = cdpAttribute(node, 'data-date') ||
-        cdpAttribute(node, 'data-start') || cdpAttribute(node, 'data-start-date') || nodeDate;
+        cdpAttribute(node, 'data-start') || cdpAttribute(node, 'data-start-date') || nodeDate ||
+        findDayDate(node);
       const eventDateMatch = eventDate.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
       if (text || ariaLabel || title) {
         events.push({
@@ -380,7 +396,8 @@ async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
     const headers = [...document.querySelectorAll('#calendar-header')].map((element) => normalize(element.textContent));
     const hosts = [...document.querySelectorAll('.smg-calendar, #room-calendar')];
     return {
-      monthMatches: headers.includes(month),
+      headers,
+      monthMatches: headers.some((header) => header.includes(month)),
       calendarHostCount: hosts.length,
     };
   }, { targetDate: date, month: expectedMonth });
@@ -434,6 +451,7 @@ async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
     calendarHostCount: Math.max(visible.calendarHostCount, calendar.hostCount),
     tableCount: calendar.tableCount,
     dayCellCount: calendar.dayCellCount,
+    dates: calendar.dates.slice(0, 40),
     eventCount: calendar.events.length,
     unmappedEventCount: calendar.unmappedEventCount,
     events: calendar.events,
@@ -653,16 +671,54 @@ async function readSmgDay(page, date) {
         [...document.querySelectorAll('.smg-calendar, #room-calendar')]
           .reduce((total, host) => total + (host.shadowRoot?.querySelectorAll('.fc-daygrid-event').length || 0), 0)
       ).catch(() => 0));
-    const diagnostics = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
-    console.log('SMG_DOM_DIAG | ' + JSON.stringify(diagnostics));
+    const diagnostic = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
+    console.log('SMG_DOM_DIAG_SUMMARY | ' + JSON.stringify({
+      error: diagnostic.error,
+      title: diagnostic.title,
+      counts: diagnostic.counts,
+      shadowHostCount: diagnostic.shadowHostCount,
+      openShadowRootCount: diagnostic.openShadowRootCount,
+      shadowCounts: diagnostic.shadowCounts,
+      frames: (diagnostic.frames || []).map((frame) => ({
+        url: frame.url,
+        title: frame.title,
+        calendarHostCount: frame.calendarHostCount,
+        tableCount: frame.tableCount,
+        dayCellCount: frame.dayCellCount,
+        iframeCount: frame.iframeCount,
+        eventCounts: frame.eventCounts,
+      })),
+      closedShadow: diagnostic.closedShadow ? {
+        hostCount: diagnostic.closedShadow.hostCount,
+        tableCount: diagnostic.closedShadow.tableCount,
+        dayCellCount: diagnostic.closedShadow.dayCellCount,
+        dateCount: diagnostic.closedShadow.dateCount,
+        eventCount: diagnostic.closedShadow.eventCount,
+        unmappedEventCount: diagnostic.closedShadow.unmappedEventCount,
+      } : null,
+    }));
     return { ready: false, state, events: [] };
   }
 
   const calendar = await readSmgCalendarEvents(page, date);
   if (!calendar.ready) {
+    const diagnostic = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
     console.log('SMG_EVENTBRON_NIET_KLAAR | ' + date + ' | ' + JSON.stringify({
       frames: calendar.frameCount,
-      diagnostics: await smgDomDiagnostics(page).catch((error) => ({ error: error.message })),
+      diagnostics: diagnostic.error ? { error: diagnostic.error } : {
+        title: diagnostic.title,
+        counts: diagnostic.counts,
+        shadowHostCount: diagnostic.shadowHostCount,
+        shadowCounts: diagnostic.shadowCounts,
+        closedShadow: diagnostic.closedShadow ? {
+          hostCount: diagnostic.closedShadow.hostCount,
+          tableCount: diagnostic.closedShadow.tableCount,
+          dayCellCount: diagnostic.closedShadow.dayCellCount,
+          dateCount: diagnostic.closedShadow.dateCount,
+          eventCount: diagnostic.closedShadow.eventCount,
+          unmappedEventCount: diagnostic.closedShadow.unmappedEventCount,
+        } : null,
+      },
     }));
     return { ready: false, state: 'VERBINDING_VERLOREN', events: [] };
   }

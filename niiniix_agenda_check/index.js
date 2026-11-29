@@ -835,6 +835,10 @@ async function createBezetEvent(page, booking, window) {
   await dialog.getByLabel('Datum', { exact: true }).fill(booking.date);
   await selectSmgTime(dialog, 'Start tijd', booking.start, booking.date);
   await selectSmgTime(dialog, 'Eind tijd', window.end, window.endDate);
+  await dialog.getByLabel('Beschrijving').fill(
+    'Bezet [' + booking.ref + '] inclusief schoonmaak'
+  );
+  await dialog.getByLabel('Prijs').fill('0');
   await dialog.getByRole('button', { name: 'Aanmaken', exact: true }).click();
   await dialog.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
   await page.waitForTimeout(800);

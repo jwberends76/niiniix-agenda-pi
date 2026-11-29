@@ -60,7 +60,7 @@ function toMinutes(value) {
 
 function expectedWindow(booking) {
   let endDate = booking.endDate || booking.date;
-  let total = toMinutes(booking.end) + 30;
+  let total = Math.ceil((toMinutes(booking.end) + 30) / 15) * 15;
   while (total >= 1440) {
     total -= 1440;
     endDate = addDays(endDate, 1);

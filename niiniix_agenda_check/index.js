@@ -8,7 +8,7 @@ const OPTIONS_FILE = '/data/options.json';
 const SNAPSHOT_FILE = '/data/booking-snapshot.json';
 const NOTIFICATION_STATE_FILE = '/data/notification-state.json';
 const INTERVAL_MS = 10 * 60 * 1000;
-const HORIZON_MONTHS = 3;
+const HORIZON_MONTHS = 14;
 const HOME_ASSISTANT_WEBHOOK_BASE = 'http://supervisor/core/api/webhook/';
 const HOME_ASSISTANT_DIRECT_WEBHOOK_BASE = 'http://homeassistant:8123/api/webhook/';
 const SMG_CDP_SESSIONS = new WeakMap();
@@ -29,8 +29,8 @@ function localDateString(value = new Date()) {
   }).format(value);
 }
 
-function monthList() {
-  const [year, month] = localDateString().split('-').map(Number);
+function monthList(now = new Date()) {
+  const [year, month] = localDateString(now).split('-').map(Number);
   return Array.from({ length: HORIZON_MONTHS }, (_, i) => {
     const d = new Date(Date.UTC(year, month - 1 + i, 1));
     return String(d.getUTCFullYear()) + '-' + pad(d.getUTCMonth() + 1);
@@ -1018,15 +1018,6 @@ async function scan(wpPage, smgPage, options = {}) {
     return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
   }
 
-  // WP month views can include archived rows; ignore bookings outside the three-month scan window.
-  const monthsToCheck = new Set(monthList());
-  const bookingsToCheck = wp.testRef ? wp.bookings : wp.bookings.filter((booking) =>
-    monthsToCheck.has(booking.date.slice(0, 7)) && !bookingIsPast(booking)
-  );
-  if (bookingsToCheck.length === 0) {
-    return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
-  }
-
   const snapshot = await readJson(SNAPSHOT_FILE, { byRef: {} });
   const previous = snapshot.byRef || {};
   const updated = { ...previous };
@@ -1034,7 +1025,7 @@ async function scan(wpPage, smgPage, options = {}) {
   const results = [];
 
   const byDate = new Map();
-  for (const booking of bookingsToCheck) {
+  for (const booking of wp.bookings) {
     if (!byDate.has(booking.date)) byDate.set(booking.date, []);
     byDate.get(booking.date).push(booking);
   }
@@ -1212,6 +1203,7 @@ module.exports = {
   inferSmgEventEnds,
   isAvailabilityEvent,
   isValidDate,
+  monthList,
   matchingBezet,
   parseBookingRow,
   smgDateFromAriaLabel,

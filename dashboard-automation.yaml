@@ -18,7 +18,7 @@ actions:
       title: "{{ trigger.json.title }}"
       content:
         type: markdown
-        content: "{{ trigger.json.message }}"
+        content: "<span style='color:#111111;'>{{ trigger.json.message }}</span>"
       initial_style: normal
       tag: niiniixagendacheck
       right_button: "{{ trigger.json.button_label }}"

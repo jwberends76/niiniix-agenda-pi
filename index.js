@@ -11,6 +11,7 @@ const INTERVAL_MS = 10 * 60 * 1000;
 const HORIZON_MONTHS = 3;
 const HOME_ASSISTANT_WEBHOOK_BASE = 'http://supervisor/core/api/webhook/';
 const HOME_ASSISTANT_DIRECT_WEBHOOK_BASE = 'http://homeassistant:8123/api/webhook/';
+const SMG_CDP_SESSIONS = new WeakMap();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pad = (n) => String(n).padStart(2, '0');
@@ -176,53 +177,164 @@ async function isSmgReady(page, date) {
   return false;
 }
 
+async function getSmgCdpSession(page) {
+  let session = SMG_CDP_SESSIONS.get(page);
+  if (session) return session;
+  session = await page.context().newCDPSession(page);
+  await session.send('DOM.enable');
+  SMG_CDP_SESSIONS.set(page, session);
+  return session;
+}
+
+function cdpAttribute(node, name) {
+  const attributes = node.attributes || [];
+  const index = attributes.indexOf(name);
+  return index >= 0 ? String(attributes[index + 1] || '') : '';
+}
+
+function cdpTextContent(node) {
+  if (node.nodeType === 3) return node.nodeValue || '';
+  return [...(node.children || []), ...(node.shadowRoots || [])]
+    .map(cdpTextContent).filter(Boolean).join(' ');
+}
+
+async function readSmgCalendarThroughCdp(page) {
+  const session = await getSmgCdpSession(page);
+  const { root } = await session.send('DOM.getDocument', { depth: 0, pierce: true });
+  const { nodeIds = [] } = await session.send('DOM.querySelectorAll', {
+    nodeId: root.nodeId,
+    selector: '.smg-calendar',
+  });
+  const dates = new Set();
+  const events = [];
+  let tableCount = 0;
+  let dayCellCount = 0;
+
+  const visit = (node, inheritedDate = '') => {
+    const nodeName = String(node.nodeName || '').toUpperCase();
+    const className = cdpAttribute(node, 'class');
+    const rawDate = cdpAttribute(node, 'data-date') || inheritedDate;
+    const dateMatch = rawDate.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+    const nodeDate = dateMatch?.[1] || inheritedDate;
+    if (nodeDate) dates.add(nodeDate);
+    if (nodeName === 'TABLE') tableCount += 1;
+    if ((nodeName === 'TD' || nodeName === 'TH') &&
+        (cdpAttribute(node, 'data-date') || /^\d{1,2}$/.test(cdpTextContent(node).trim()))) {
+      dayCellCount += 1;
+    }
+
+    const lowerClass = className.toLowerCase();
+    const isEvent = /(^|\s)(fc-daygrid-event|fc-event|fc-list-event)(\s|$)/i.test(className) ||
+      Boolean(cdpAttribute(node, 'data-event-id') || cdpAttribute(node, 'data-booking-id')) ||
+      /booking-event|agenda-event|calendar-event/i.test(lowerClass);
+    if (isEvent) {
+      const text = cdpTextContent(node).replace(/\s+/g, ' ').trim();
+      const ariaLabel = cdpAttribute(node, 'aria-label');
+      const title = cdpAttribute(node, 'title');
+      const eventDate = cdpAttribute(node, 'data-date') ||
+        cdpAttribute(node, 'data-start') || cdpAttribute(node, 'data-start-date') || nodeDate;
+      const eventDateMatch = eventDate.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+      if (text || ariaLabel || title) {
+        events.push({
+          date: eventDateMatch?.[1] || '',
+          text,
+          ariaLabel,
+          title,
+        });
+      }
+    }
+
+    for (const child of node.children || []) visit(child, nodeDate);
+    for (const shadowRoot of node.shadowRoots || []) visit(shadowRoot, nodeDate);
+  };
+
+  for (const nodeId of nodeIds) {
+    const { node } = await session.send('DOM.describeNode', {
+      nodeId,
+      depth: -1,
+      pierce: true,
+    });
+    visit(node);
+  }
+
+  const uniqueEvents = [...new Map(events.map((event) => [
+    [event.date, event.text, event.ariaLabel, event.title].join('|'), event,
+  ])).values()];
+  return {
+    hostCount: nodeIds.length,
+    tableCount,
+    dayCellCount,
+    dates: [...dates],
+    events: uniqueEvents,
+    unmappedEventCount: uniqueEvents.filter((event) => !event.date).length,
+  };
+}
+
 async function inspectSmgCalendarFrame(frame, date, expectedMonth) {
-  return frame.evaluate(({ targetDate, month }) => {
+  const visible = await frame.evaluate(({ targetDate, month }) => {
     const normalize = (value) => String(value || '').replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
     const headers = [...document.querySelectorAll('#calendar-header')].map((element) => normalize(element.textContent));
     const hosts = [...document.querySelectorAll('.smg-calendar')];
-    const tables = [...document.querySelectorAll('.smg-calendar table, #room-calendar table')];
-    const dayCells = tables.flatMap((table) => [...table.querySelectorAll('td, th')]);
-    const dayNumbers = dayCells.map((cell) => (cell.textContent || '').trim())
-      .filter((value) => /^\d{1,2}$/.test(value)).map(Number);
-    const selectors = [
-      '.fc-daygrid-event', '.fc-event', '.fc-list-event', '[data-event-id]',
-      '[data-booking-id]', '[class*="booking-event" i]', '[class*="agenda-event" i]',
-      '[class*="calendar-event" i]',
-    ];
-    const elements = new Set();
-    const roots = hosts.map((host) => host.shadowRoot).filter(Boolean);
-    for (const selector of selectors) {
-      for (const element of document.querySelectorAll(selector)) elements.add(element);
-      for (const root of roots) for (const element of root.querySelectorAll(selector)) elements.add(element);
-    }
-    const events = [...elements].map((element) => {
-      let dateElement = element;
-      while (dateElement && !dateElement.matches?.('[data-date]')) dateElement = dateElement.parentElement;
-      const rawDate = dateElement?.getAttribute('data-date') || element.getAttribute('data-date') ||
-        element.getAttribute('data-start') || element.getAttribute('data-start-date') || '';
-      const label = [element.innerText, element.textContent, element.getAttribute('aria-label'),
-        element.getAttribute('title')].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
-      const dateMatch = String(rawDate).match(/\b(20\d{2}-\d{2}-\d{2})\b/) ||
-        label.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-      return {
-        date: dateMatch?.[1] || '',
-        text: label,
-        ariaLabel: element.getAttribute('aria-label') || '',
-        title: element.getAttribute('title') || '',
-      };
-    }).filter((event) => event.text || event.ariaLabel || event.title);
     return {
       monthMatches: headers.includes(month),
-      hasTargetDay: dayNumbers.includes(Number(targetDate.slice(-2))),
       calendarHostCount: hosts.length,
-      tableCount: tables.length,
-      dayCellCount: dayNumbers.length,
-      eventCount: events.length,
-      unmappedEventCount: events.filter((event) => !event.date).length,
-      events,
     };
   }, { targetDate: date, month: expectedMonth });
+  let calendar = { hostCount: 0, tableCount: 0, dayCellCount: 0, dates: [], events: [], unmappedEventCount: 0 };
+  try {
+    calendar = await readSmgCalendarThroughCdp(frame.page());
+  } catch {
+    calendar = await frame.evaluate(() => {
+      const hosts = [...document.querySelectorAll('.smg-calendar')];
+      const tables = hosts.flatMap((host) => [...(host.shadowRoot?.querySelectorAll('table') || [])]);
+      const dates = new Set(tables.flatMap((table) => [...table.querySelectorAll('[data-date]')]
+        .map((cell) => cell.getAttribute('data-date') || '')
+        .filter((value) => /^20\d{2}-\d{2}-\d{2}$/.test(value))));
+      const selectors = [
+        '.fc-daygrid-event', '.fc-event', '.fc-list-event', '[data-event-id]',
+        '[data-booking-id]', '[class*="booking-event" i]', '[class*="agenda-event" i]',
+        '[class*="calendar-event" i]',
+      ];
+      const elements = new Set();
+      for (const host of hosts) {
+        for (const selector of selectors) {
+          for (const element of host.shadowRoot?.querySelectorAll(selector) || []) elements.add(element);
+        }
+      }
+      const events = [...elements].map((element) => {
+        const cell = element.closest('[data-date]');
+        const text = [element.innerText, element.textContent].filter(Boolean).join(' ')
+          .replace(/\s+/g, ' ').trim();
+        const ariaLabel = element.getAttribute('aria-label') || '';
+        const title = element.getAttribute('title') || '';
+        return {
+          date: cell?.getAttribute('data-date') || element.getAttribute('data-date') || '',
+          text,
+          ariaLabel,
+          title,
+        };
+      }).filter((event) => event.text || event.ariaLabel || event.title);
+      return {
+        hostCount: hosts.length,
+        tableCount: tables.length,
+        dayCellCount: tables.reduce((total, table) => total + table.querySelectorAll('td, th').length, 0),
+        dates: [...dates],
+        events,
+        unmappedEventCount: events.filter((event) => !event.date).length,
+      };
+    });
+  }
+  return {
+    ...visible,
+    hasTargetDay: calendar.dates.includes(date),
+    calendarHostCount: Math.max(visible.calendarHostCount, calendar.hostCount),
+    tableCount: calendar.tableCount,
+    dayCellCount: calendar.dayCellCount,
+    eventCount: calendar.events.length,
+    unmappedEventCount: calendar.unmappedEventCount,
+    events: calendar.events,
+    cdpAvailable: calendar.hostCount > 0,
+  };
 }
 
 async function readSmgCalendarEvents(page, date) {
@@ -362,7 +474,21 @@ async function smgDomDiagnostics(page) {
       return { url: frame.url().split('?')[0], error: error.message };
     }
   }));
-  return { ...documentDiagnostics, frames };
+  let closedShadow = null;
+  try {
+    const calendar = await readSmgCalendarThroughCdp(page);
+    closedShadow = {
+      hostCount: calendar.hostCount,
+      tableCount: calendar.tableCount,
+      dayCellCount: calendar.dayCellCount,
+      dateCount: calendar.dates.length,
+      eventCount: calendar.events.length,
+      unmappedEventCount: calendar.unmappedEventCount,
+    };
+  } catch (error) {
+    closedShadow = { error: error.message };
+  }
+  return { ...documentDiagnostics, frames, closedShadow };
 }
 
 async function collectWebsiteBookings(page, options = {}) {

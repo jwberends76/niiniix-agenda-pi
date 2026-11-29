@@ -106,3 +106,16 @@ test('rolling scan horizon reaches December 2027 from November 2026', () => {
   assert.equal(months[0], '2026-11');
   assert.equal(months.at(-1), '2027-12');
 });
+
+
+test('rounds a non-quarter-hour cleanup end up to the next SMG slot', () => {
+  assert.deepEqual(expectedWindow({
+    date: '2027-12-29', endDate: '2027-12-30', start: '16:00', end: '00:18',
+  }), {
+    date: '2027-12-29',
+    end: '01:00',
+    endDate: '2027-12-30',
+    startMinutes: 960,
+    endMinutes: 1500,
+  });
+});

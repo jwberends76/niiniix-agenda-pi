@@ -822,7 +822,16 @@ async function createBezetEvent(page, booking, window) {
 
   await page.getByRole('button', { name: 'Nieuw event aanmaken', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Event aanmaken', exact: true });
-  await dialog.getByRole('radio', { name: 'Bezet', exact: true }).check();
+  const occupyRadio = dialog.getByRole('radio', { name: 'Bezet', exact: true });
+  if (!(await occupyRadio.isChecked())) {
+    // SMG renders the radio beneath its label. Clicking the radio directly is
+    // intercepted by that visible label in Chromium; click the associated
+    // label and then verify that the radio actually changed state.
+    await dialog.locator('label[for="planning-type-occupy-event-form"]').click();
+  }
+  if (!(await occupyRadio.isChecked())) {
+    throw new Error('SMG heeft het eventtype Bezet niet geselecteerd');
+  }
   await dialog.getByLabel('Datum', { exact: true }).fill(booking.date);
   await selectSmgTime(dialog, 'Start tijd', booking.start, booking.date);
   await selectSmgTime(dialog, 'Eind tijd', window.end, window.endDate);

@@ -1,5 +1,5 @@
 name: "NiiNiiX Agenda-check"
-version: "0.3.9"
+version: "0.3.10"
 slug: "niiniix_agenda_check"
 description: "Sluit toekomstige website- en handmatige boekingen in SMG en meldt de uitkomst op het Home Assistant-dashboard."
 url: "https://github.com/jwberends76/niiniix-agenda-pi/tree/main/niiniix_agenda_check"
@@ -10,6 +10,7 @@ machine:
 startup: application
 boot: auto
 init: true
+homeassistant_api: true
 ingress: true
 ingress_port: 8099
 panel_icon: mdi:calendar-check
@@ -25,6 +26,3 @@ schema:
   dashboard_webhook_id: str
   test_booking_ref: str
   test_booking_month: str
-
-
-

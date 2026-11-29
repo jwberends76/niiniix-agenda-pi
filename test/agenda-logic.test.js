@@ -2,10 +2,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   expectedWindow,
+  inferSmgEventEnds,
   isAvailabilityEvent,
   isValidDate,
   matchingBezet,
   parseBookingRow,
+  smgTimeTokens,
   sourceMatchesBookingRow,
 } = require('../index');
 
@@ -66,12 +68,33 @@ test('recognizes SMG wellness offers with a leading time range as availability',
   assert.equal(isAvailabilityEvent({ text: '12:00 – 14:30Bezet' }), false);
 });
 
+test('reads FullCalendar time ranges and conservatively infers an unlabelled booking end', () => {
+  assert.deepEqual(smgTimeTokens('12:00–14:30 Bezet'), ['12:00', '14:30']);
+  const events = inferSmgEventEnds([
+    { text: '12:00 #804639', times: ['12:00'] },
+    { text: '15:00–16:00 Schoonmaak', times: ['15:00', '16:00'] },
+    { text: '16:00–18:00 Blok', times: ['16:00', '18:00'] },
+  ], '2026-11-29');
+  assert.deepEqual(events[0].times, ['12:00', '15:00']);
+  assert.equal(events[0].inferredEnd, true);
+});
+
 test('matches a marked SMG block only to its own WordPress reference', () => {
   const booking = { ref: 'HAND-ABC123', start: '12:00' };
   const window = { end: '14:30' };
   const events = [
     { text: 'Bezet [HAND-ABC123] inclusief schoonmaak', times: ['12:00', '14:30'] },
     { text: 'Bezet [HAND-OTHER123] inclusief schoonmaak', times: ['12:00', '14:30'] },
+  ];
+  assert.deepEqual(matchingBezet(events, booking, window), [events[0]]);
+});
+
+test('matches a Bezet event when its FullCalendar label starts with the event time', () => {
+  const booking = { ref: 'HAND-ABC123', start: '12:00' };
+  const window = { end: '14:30' };
+  const events = [
+    { text: '12:00 Bezet', times: ['12:00', '14:30'] },
+    { text: '12:00 #804639', times: ['12:00', '14:30'] },
   ];
   assert.deepEqual(matchingBezet(events, booking, window), [events[0]]);
 });

@@ -39,6 +39,16 @@ function normalizeClock(value) {
   return value?.match(/(\d{1,2}:\d{2})$/)?.[1] || '';
 }
 
+function smgTimeTokens(value) {
+  return [...new Set(String(value || '').match(/\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g) || [])];
+}
+
+function stripSmgTimePrefix(value) {
+  return String(value || '')
+    .replace(/^\s*\d{1,2}:\d{2}(?:\s*[-–—]\s*\d{1,2}:\d{2})?\s*/, '')
+    .trim();
+}
+
 function toMinutes(value) {
   const clock = normalizeClock(value);
   if (!clock) return NaN;
@@ -148,9 +158,18 @@ function smgDateLabel(date) {
 
 async function isSmgReady(page, date) {
   if (!page.url().includes('/rooms/804/planning')) return false;
-  const list = page.locator('ol[aria-label="Lijst aan events op ' + smgDateLabel(date) + '"]');
+  const expectedMonth = new Intl.DateTimeFormat('nl-NL', {
+    timeZone: 'Europe/Amsterdam', month: 'long', year: 'numeric',
+  }).format(new Date(date + 'T12:00:00Z')).replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
   try {
-    await list.waitFor({ state: 'visible', timeout: 12000 });
+    await page.waitForFunction(({ expectedMonth: month, date: targetDate }) => {
+      const header = (document.querySelector('#calendar-header')?.textContent || '')
+        .replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const days = [...document.querySelectorAll('td.fc-daygrid-day[data-date]')];
+      const hasTargetDay = days.some((day) => day.getAttribute('data-date') === targetDate);
+      return header === month && days.length >= 28 && hasTargetDay &&
+        document.querySelectorAll('.fc-daygrid-event').length > 0;
+    }, { expectedMonth, date }, { timeout: 15000 });
     return true;
   } catch {
     return false;
@@ -200,6 +219,17 @@ async function smgDomDiagnostics(page) {
         parentClass: element.parentElement ? classText(element.parentElement) : '',
         parentText: (element.parentElement?.innerText || '').trim().slice(0, 240),
       }));
+    const fcEvents = [...document.querySelectorAll('.fc-daygrid-event')].slice(0, 30).map((element) => {
+      const cell = element.closest('td.fc-daygrid-day[data-date]');
+      return {
+        date: cell?.getAttribute('data-date') || '',
+        className: classText(element),
+        text: (element.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 180),
+        ariaLabel: element.getAttribute('aria-label') || '',
+        title: element.getAttribute('title') || '',
+        href: element.getAttribute('href') || '',
+      };
+    });
     return {
       counts,
       title: document.title,
@@ -207,6 +237,7 @@ async function smgDomDiagnostics(page) {
       tables,
       calendars,
       timeLeaves,
+      fcEvents,
     };
   });
 }
@@ -260,34 +291,61 @@ async function readSmgDay(page, date) {
   }
   await page.waitForTimeout(700);
   if (!(await isSmgReady(page, date))) {
-    const state = await pageFailureState(page);
+    const pageState = await pageFailureState(page);
+    const state = pageState === 'LOGIN_REQUIRED' ? pageState : 'VERBINDING_VERLOREN';
     const title = await page.title().catch(() => '');
-    const labels = await page.locator('ol[aria-label]').evaluateAll((els) =>
-      els.map((el) => el.getAttribute('aria-label')).filter(Boolean)
-    ).catch(() => []);
     console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
-      ' | eventlijsten=' + JSON.stringify(labels));
+      ' | FullCalendar-events=' + await page.locator('.fc-daygrid-event').count().catch(() => 0));
     const diagnostics = await smgDomDiagnostics(page).catch((error) => ({ error: error.message }));
     console.log('SMG_DOM_DIAG | ' + JSON.stringify(diagnostics));
     return { ready: false, state, events: [] };
   }
 
-  const list = page.locator('ol[aria-label="Lijst aan events op ' + smgDateLabel(date) + '"]');
-  if (!(await list.count())) return { ready: false, events: [] };
-  const events = await list.locator('li').evaluateAll((els) => els.map((el) => ({
-    text: (el.innerText || '').trim(),
-    times: [...el.querySelectorAll('time')].map((node) => (node.innerText || '').trim()),
-  })));
+  const calendarEvents = await page.locator('.fc-daygrid-event').evaluateAll((elements) =>
+    elements.map((element) => {
+      const cell = element.closest('td.fc-daygrid-day[data-date]');
+      const text = (element.innerText || '').replace(/\s+/g, ' ').trim();
+      return {
+        date: cell?.getAttribute('data-date') || '',
+        text,
+        ariaLabel: element.getAttribute('aria-label') || '',
+        title: element.getAttribute('title') || '',
+        href: element.getAttribute('href') || '',
+      };
+    })
+  );
+  const events = inferSmgEventEnds(calendarEvents
+    .filter((event) => event.date === date)
+    .map((event) => ({
+      ...event,
+      times: smgTimeTokens([event.text, event.ariaLabel, event.title].join(' ')),
+    })), date);
+  console.log('SMG_KALENDER_EVENTS | ' + date + ' | ' + JSON.stringify(events.slice(0, 20)));
   return { ready: true, events };
 }
 
 function isAvailabilityEvent(event) {
   const text = event.text || '';
   if (/#\d+|€|\bSchoonmaak\b|\bgasten?\b/i.test(text)) return false;
-  const label = text
-    .replace(/^\s*\d{1,2}:\d{2}\s*[–—-]\s*\d{1,2}:\d{2}\s*/, '')
-    .trim();
+  const label = stripSmgTimePrefix(text);
   return /^(?:Vrij|Blok|wellness|beschikbaar|Early bird deal|Extra lang genieten|\d+(?:[,.]\d+)?\s*uur\s+wellness)\b/i.test(label);
+}
+
+function inferSmgEventEnds(events, date) {
+  const starts = events.map((event) => ({
+    event,
+    start: event.times?.[0] || '',
+    minute: event.times?.[0] ? absoluteEventMinutes(event.times[0], date) : NaN,
+  }));
+  return events.map((event) => {
+    if (!event.times?.length || event.times.length > 1 || isAvailabilityEvent(event)) return event;
+    const current = starts.find((item) => item.event === event);
+    const next = starts
+      .filter((item) => item.event !== event && !isAvailabilityEvent(item.event) &&
+        Number.isFinite(item.minute) && item.minute > current.minute)
+      .sort((a, b) => a.minute - b.minute)[0];
+    return { ...event, times: [event.times[0], next?.start || '00:00'], inferredEnd: true };
+  });
 }
 
 function absoluteEventMinutes(value, baseDate) {
@@ -318,7 +376,7 @@ function hasProtectedOverlap(events, window, ignoredEvents = []) {
 function matchingBezet(events, booking, window) {
   return events.filter((event) =>
     (() => {
-      const title = (event.text || '').trim();
+      const title = stripSmgTimePrefix(event.text);
       const markedRef = title.match(/^Bezet\s+\[((?:NNX|HAND)-[A-Z0-9-]+)\](?:\s+inclusief schoonmaak)?$/i)?.[1];
       return (markedRef ? markedRef.toUpperCase() === booking.ref.toUpperCase() : /^Bezet(?:\s+inclusief schoonmaak)?$/i.test(title));
     })() &&
@@ -387,12 +445,18 @@ async function postDashboardWebhook(payload) {
     console.log('DASHBOARD_WEBHOOK_NIET_INGESTELD | Stel de lokale Home Assistant-meldingsautomatisering in.');
     return false;
   }
-  const response = await fetch(HOME_ASSISTANT_WEBHOOK_BASE + encodeURIComponent(webhookId), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(5000),
-  });
+  let response;
+  try {
+    response = await fetch(HOME_ASSISTANT_WEBHOOK_BASE + encodeURIComponent(webhookId), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch (error) {
+    const cause = error.cause?.message || error.cause?.code || error.message;
+    throw new Error('Home Assistant-webhook niet bereikbaar: ' + cause);
+  }
   if (!response.ok) throw new Error('Home Assistant-webhook antwoordde met HTTP ' + response.status);
   return true;
 }
@@ -673,10 +737,12 @@ if (require.main === module) {
 module.exports = {
   addDays,
   expectedWindow,
+  inferSmgEventEnds,
   isAvailabilityEvent,
   isValidDate,
   matchingBezet,
   parseBookingRow,
+  smgTimeTokens,
   sourceMatchesBookingRow,
 };
 

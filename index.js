@@ -172,12 +172,16 @@ async function collectWebsiteBookings(page, options = {}) {
     const url = WP_BASE + '&nnx_month=' + month;
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    } catch {
+    } catch (error) {
+      console.log('WORDPRESS_NAVIGATIE_MISLUKT | ' + error.message);
       return { ready: false, state: 'VERBINDING_VERLOREN', bookings: [] };
     }
     await page.waitForTimeout(900);
     if (!(await isWpReady(page, month))) {
-      return { ready: false, state: await pageFailureState(page), bookings: [] };
+      const state = await pageFailureState(page);
+      const title = await page.title().catch(() => '');
+      console.log('WORDPRESS_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title);
+      return { ready: false, state, bookings: [] };
     }
 
     const rows = await page.locator('tr').evaluateAll((els) =>
@@ -196,12 +200,20 @@ async function collectWebsiteBookings(page, options = {}) {
 async function readSmgDay(page, date) {
   try {
     await page.goto(SMG_BASE + '?date=' + date, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  } catch {
+  } catch (error) {
+    console.log('SMG_NAVIGATIE_MISLUKT | ' + error.message);
     return { ready: false, state: 'VERBINDING_VERLOREN', events: [] };
   }
   await page.waitForTimeout(700);
   if (!(await isSmgReady(page, date))) {
-    return { ready: false, state: await pageFailureState(page), events: [] };
+    const state = await pageFailureState(page);
+    const title = await page.title().catch(() => '');
+    const labels = await page.locator('ol[aria-label]').evaluateAll((els) =>
+      els.map((el) => el.getAttribute('aria-label')).filter(Boolean)
+    ).catch(() => []);
+    console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
+      ' | eventlijsten=' + JSON.stringify(labels));
+    return { ready: false, state, events: [] };
   }
 
   const list = page.locator('ol[aria-label="Lijst aan events op ' + smgDateLabel(date) + '"]');
@@ -567,9 +579,14 @@ async function main() {
       const report = { checkedAt: started, ...result };
       await writeJson(STATUS_FILE, report);
       console.log(report.state + ' | ' + (report.checked || 0) + ' boekingen gecontroleerd' +
+        (report.site ? ' | site ' + report.site : '') +
         (report.testRef ? ' | tijdelijke test ' + report.testRef : '') + ' | ' + started);
-      await notifyConnection(report, notificationStates);
-      await notifyBookingResults(report.results || [], notificationStates);
+      await notifyConnection(report, notificationStates).catch((error) =>
+        console.log('DASHBOARD_MELDING_MISLUKT | ' + error.message)
+      );
+      await notifyBookingResults(report.results || [], notificationStates).catch((error) =>
+        console.log('DASHBOARD_MELDING_MISLUKT | ' + error.message)
+      );
       for (const item of report.results || []) {
         if (!['OK', 'GESLOTEN', 'VERLEDEN_BLOK_ONTBREEKT'].includes(item.status)) {
           console.log(item.status + ' ' + item.ref + ' ' + item.date + ' ' + item.start + '-' +
@@ -581,7 +598,9 @@ async function main() {
       }
     } catch (error) {
       console.log('SCANFOUT | ' + error.message);
-      await notifyConnection({ state: 'SCANFOUT' }, notificationStates).catch(() => {});
+      await notifyConnection({ state: 'SCANFOUT' }, notificationStates).catch((notifyError) =>
+        console.log('DASHBOARD_MELDING_MISLUKT | ' + notifyError.message)
+      );
       if (!browserSessionAlive(session)) session = null;
     }
     await sleep(INTERVAL_MS);

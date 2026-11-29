@@ -19,7 +19,7 @@ De optionele instellingen `test_booking_ref` en `test_booking_month` beperken ee
 
 ## Dashboardmeldingen
 
-De app gebruikt een lokale Home Assistant-webhook. Zo krijgt hij geen brede beheertoegang tot Home Assistant.
+De app verstuurt dashboardmeldingen naar de ingestelde lokale Home Assistant-webhook. Daarvoor heeft de add-on `homeassistant_api: true` nodig en gebruikt hij de `SUPERVISOR_TOKEN` uitsluitend voor een POST naar die webhook. Home Assistant beschrijft deze machtiging als beheerderstoegang tot de volledige Core API via de Supervisor-proxy; de machtiging zelf is dus breder dan het gebruik door de app. Laat `local_only` aanstaan en behandel de webhook-ID als een wachtwoord.
 
 1. Maak in Home Assistant een automatisering met een Webhook-trigger. Laat "Alleen toegankelijk vanaf het lokale netwerk" aanstaan en gebruik alleen de methode POST.
 2. Gebruik de acties uit dashboard-automation.yaml. Vervang de voorbeeld-webhook-ID door de ID die Home Assistant voor de automatisering heeft gemaakt.

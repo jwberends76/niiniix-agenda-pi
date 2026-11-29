@@ -219,7 +219,7 @@ async function readSmgCalendarThroughCdp(page) {
     for (let index = 0; index < rawAttributes.length; index += 2) {
       const name = String(rawAttributes[index] || '');
       if (name === 'class' || name === 'id' || name === 'role' || name === 'title' ||
-          name === 'aria-label' || name.startsWith('data-')) {
+          name === 'href' || name.startsWith('aria-') || name.startsWith('data-')) {
         attributes.push([name, String(rawAttributes[index + 1] || '').slice(0, 100)]);
       }
     }
@@ -229,6 +229,20 @@ async function readSmgCalendarThroughCdp(page) {
       text: cdpTextContent(node).replace(/\s+/g, ' ').trim().slice(0, 180),
       children: (node.children || []).slice(0, 6).map((child) => String(child.nodeName || '')),
     };
+  };
+
+  const summarizeCell = (node) => {
+    const descendants = [];
+    const collect = (parent, depth = 0) => {
+      if (depth >= 4 || descendants.length >= 12) return;
+      for (const child of parent.children || []) {
+        if (descendants.length >= 12) break;
+        descendants.push(summarizeNode(child));
+        collect(child, depth + 1);
+      }
+    };
+    collect(node);
+    return { ...summarizeNode(node), descendants };
   };
 
   const visit = (node, inheritedDate = '') => {
@@ -245,7 +259,7 @@ async function readSmgCalendarThroughCdp(page) {
     if ((nodeName === 'TD' || nodeName === 'TH') &&
         (cdpAttribute(node, 'data-date') || /^\d{1,2}$/.test(cdpTextContent(node).trim()))) {
       dayCellCount += 1;
-      if (cellSamples.length < 12) cellSamples.push(summarizeNode(node));
+      if (cellSamples.length < 6) cellSamples.push(summarizeCell(node));
     }
 
     const lowerClass = className.toLowerCase();

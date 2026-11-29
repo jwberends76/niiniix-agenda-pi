@@ -168,16 +168,46 @@ async function smgDomDiagnostics(page) {
     const counts = Object.fromEntries(selectors.map((selector) => [
       selector, document.querySelectorAll(selector).length,
     ]));
-    const samples = [...document.querySelectorAll(
-      '[data-date], .fc-event, .fc-daygrid-event, .fc-list-event, [class*="event"]'
+    const classText = (element) => typeof element.className === 'string'
+      ? element.className.slice(0, 160)
+      : String(element.className?.baseVal || '').slice(0, 160);
+    const tables = [...document.querySelectorAll('table')].slice(0, 6).map((element) => ({
+      className: classText(element),
+      role: element.getAttribute('role') || '',
+      ariaLabel: element.getAttribute('aria-label') || '',
+      rows: element.rows?.length || 0,
+      cells: element.rows?.[0]?.cells?.length || 0,
+      text: (element.innerText || '').slice(0, 1000),
+    }));
+    const calendars = [...document.querySelectorAll(
+      '[class*="calendar" i], [id*="calendar" i], [role="grid"]'
     )].slice(0, 12).map((element) => ({
       tag: element.tagName.toLowerCase(),
-      className: typeof element.className === 'string'
-        ? element.className.slice(0, 160)
-        : String(element.className?.baseVal || '').slice(0, 160),
-      date: element.getAttribute('data-date') || '',
+      id: element.id || '',
+      className: classText(element),
+      role: element.getAttribute('role') || '',
+      ariaLabel: element.getAttribute('aria-label') || '',
+      text: (element.innerText || '').slice(0, 500),
     }));
-    return { counts, samples };
+    const timeLeaves = [...document.querySelectorAll('body *')]
+      .filter((element) => element.children.length === 0 &&
+        /\b\d{1,2}:\d{2}\b/.test(element.innerText || ''))
+      .slice(0, 30).map((element) => ({
+        tag: element.tagName.toLowerCase(),
+        className: classText(element),
+        text: (element.innerText || '').trim().slice(0, 180),
+        parentTag: element.parentElement?.tagName.toLowerCase() || '',
+        parentClass: element.parentElement ? classText(element.parentElement) : '',
+        parentText: (element.parentElement?.innerText || '').trim().slice(0, 240),
+      }));
+    return {
+      counts,
+      title: document.title,
+      bodyText: (document.body?.innerText || '').slice(0, 1800),
+      tables,
+      calendars,
+      timeLeaves,
+    };
   });
 }
 

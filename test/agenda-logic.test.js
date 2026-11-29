@@ -1,0 +1,70 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {
+  expectedWindow,
+  isAvailabilityEvent,
+  isValidDate,
+  matchingBezet,
+  parseBookingRow,
+  sourceMatchesBookingRow,
+} = require('../index');
+
+test('parses manual WordPress bookings with an en dash and end date', () => {
+  const booking = parseBookingRow(
+    'Handmatig | HAND-12562AE3CCE7 | 01-12-2027 12:00–01-12-2027 14:00 | Bezet'
+  );
+  assert.deepEqual(booking, {
+    ref: 'HAND-12562AE3CCE7',
+    date: '2027-12-01',
+    endDate: '2027-12-01',
+    start: '12:00',
+    end: '14:00',
+  });
+  assert.equal(sourceMatchesBookingRow('Handmatig | HAND-12562AE3CCE7', booking), true);
+});
+
+test('parses website bookings and rejects cancelled rows', () => {
+  const booking = parseBookingRow('Eigen website | NNX-ABC123 | 03-12-2027 09:00-12:00');
+  assert.equal(booking?.ref, 'NNX-ABC123');
+  assert.equal(sourceMatchesBookingRow('Eigen website | NNX-ABC123 | Bezet', booking), true);
+  assert.equal(sourceMatchesBookingRow('Handmatig | HAND-ABC123 | geannuleerd', {
+    ref: 'HAND-ABC123',
+  }), false);
+  assert.equal(sourceMatchesBookingRow('Eigen website | NNX-ABC123', {
+    ref: 'HAND-ABC123',
+  }), false);
+});
+
+test('rejects invalid calendar dates', () => {
+  assert.equal(isValidDate('2027-02-29'), false);
+  assert.equal(isValidDate('2028-02-29'), true);
+  assert.equal(parseBookingRow('Handmatig | HAND-ABC123 | 31-02-2027 12:00–14:00'), null);
+});
+
+test('adds the thirty minute cleaning buffer across midnight', () => {
+  assert.deepEqual(expectedWindow({
+    date: '2027-12-01', endDate: '2027-12-01', start: '22:00', end: '23:45',
+  }), {
+    date: '2027-12-01',
+    end: '00:15',
+    endDate: '2027-12-02',
+    startMinutes: 1320,
+    endMinutes: 1455,
+  });
+});
+
+test('treats SMG availability blocks as available and bookings as protected', () => {
+  assert.equal(isAvailabilityEvent({ text: 'Blok' }), true);
+  assert.equal(isAvailabilityEvent({ text: 'Vrij 12:00-14:00' }), true);
+  assert.equal(isAvailabilityEvent({ text: 'Bezet [HAND-ABC123] inclusief schoonmaak' }), false);
+});
+
+test('matches a marked SMG block only to its own WordPress reference', () => {
+  const booking = { ref: 'HAND-ABC123', start: '12:00' };
+  const window = { end: '14:30' };
+  const events = [
+    { text: 'Bezet [HAND-ABC123] inclusief schoonmaak', times: ['12:00', '14:30'] },
+    { text: 'Bezet [HAND-OTHER123] inclusief schoonmaak', times: ['12:00', '14:30'] },
+  ];
+  assert.deepEqual(matchingBezet(events, booking, window), [events[0]]);
+});

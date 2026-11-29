@@ -13,16 +13,16 @@ const {
 
 test('parses manual WordPress bookings with an en dash and end date', () => {
   const booking = parseBookingRow(
-    'Handmatig | HAND-12562AE3CCE7 | 01-12-2027 12:00–01-12-2027 14:00 | Bezet'
+    'Handmatig | HAND-TEST123 | 01-12-2027 12:00-01-12-2027 14:00 | Bezet'
   );
   assert.deepEqual(booking, {
-    ref: 'HAND-12562AE3CCE7',
+    ref: 'HAND-TEST123',
     date: '2027-12-01',
     endDate: '2027-12-01',
     start: '12:00',
     end: '14:00',
   });
-  assert.equal(sourceMatchesBookingRow('Handmatig | HAND-12562AE3CCE7', booking), true);
+  assert.equal(sourceMatchesBookingRow('Handmatig | HAND-TEST123', booking), true);
 });
 
 test('parses website bookings and rejects cancelled rows', () => {

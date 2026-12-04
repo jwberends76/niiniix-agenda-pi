@@ -1,5 +1,5 @@
 name: "NiiNiiX Agenda-check"
-version: "0.3.14"
+version: "0.3.15"
 slug: "niiniix_agenda_check"
 description: "Sluit toekomstige website- en handmatige boekingen in SMG en meldt de uitkomst op het Home Assistant-dashboard."
 url: "https://github.com/jwberends76/niiniix-agenda-pi/tree/main/niiniix_agenda_check"
@@ -22,7 +22,15 @@ options:
   dashboard_webhook_id: ""
   test_booking_ref: ""
   test_booking_month: ""
+  wordpress_username: ""
+  wordpress_password: ""
+  smg_username: ""
+  smg_password: ""
 schema:
   dashboard_webhook_id: str
   test_booking_ref: str
   test_booking_month: str
+  wordpress_username: str?
+  wordpress_password: password?
+  smg_username: str?
+  smg_password: password?

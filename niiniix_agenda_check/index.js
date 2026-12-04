@@ -1134,9 +1134,36 @@ function browserSessionAlive(session) {
   }
 }
 
+async function restoreLogin(session, site, options, attempted) {
+  const wordpress = site === 'WordPress';
+  if (!wordpress && site !== 'SMG') return;
+  const page = wordpress ? session.wpPage : session.smgPage;
+  const origin = new URL(wordpress ? WP_BASE : SMG_BASE).origin;
+  const prefix = wordpress ? 'wordpress' : 'smg';
+  const user = options[prefix + '_username'];
+  const password = options[prefix + '_password'];
+  if (!user || !password || attempted.has(site) || new URL(page.url()).origin !== origin) return;
+  // Only submit a conventional password form back to the configured HTTPS host.
+  const form = page.locator('form:visible').filter({ has: page.locator('input[type="password"]:visible') });
+  if (await form.count() !== 1) return;
+  const action = await form.evaluate(el => el.action);
+  if (new URL(action).origin !== origin) return;
+  const username = form.locator('input:is([type="email"],[type="text"],[autocomplete="username"]):visible');
+  const secret = form.locator('input[type="password"]:visible');
+  const submit = form.locator('button[type="submit"]:visible,input[type="submit"]:visible,button:not([type]):visible');
+  if (await username.count() !== 1 || await secret.count() !== 1 || await submit.count() !== 1) return;
+  attempted.add(site);
+  await username.fill(user);
+  await secret.fill(password);
+  if (new URL(page.url()).origin !== origin || new URL(await form.evaluate(el => el.action)).origin !== origin) return;
+  await submit.click({ timeout: 10000 });
+  console.log('AANMELDING_VERZONDEN | ' + site);
+}
+
 async function main() {
   console.log('Agenda-automatisering gestart. Alleen ontbrekende toekomstige Bezet-blokken voor eigen website- en handmatige boekingen worden aangemaakt. Bestaande SMG-events en WordPress-boekingen worden niet aangepast of verwijderd. Controle elke tien minuten.');
   const notificationStates = await readJson(NOTIFICATION_STATE_FILE, {});
+  const attemptedLogins = new Set();
   let session = null;
   let retryDelay = 60 * 1000;
 
@@ -1151,6 +1178,14 @@ async function main() {
       }
       const options = await readJson(OPTIONS_FILE, {});
       const result = await scan(session.wpPage, session.smgPage, options);
+      if (result.state === 'LOGIN_REQUIRED') {
+        await restoreLogin(session, result.site, options, attemptedLogins).catch(() =>
+          console.log('AUTOMATISCHE_LOGIN_NIET_VOLTOOID | ' + result.site));
+      } else if (result.state === 'VERBINDING_VERLOREN' && retryDelay > 60000) {
+        await session.context.close().catch(() => {});
+        session = null;
+      }
+      if (!['LOGIN_REQUIRED', 'VERBINDING_VERLOREN', 'SCANFOUT'].includes(result.state)) attemptedLogins.clear();
       const report = { checkedAt: started, ...result };
       await writeJson(STATUS_FILE, report);
       console.log(report.state + ' | ' + (report.checked || 0) + ' boekingen gecontroleerd' +

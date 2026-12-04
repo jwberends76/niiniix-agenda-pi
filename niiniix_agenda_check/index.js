@@ -1110,13 +1110,20 @@ async function openBrowserSession() {
   const pages = context.pages();
   const wpPage = pages[0] || await context.newPage();
   const smgPage = pages[1] || await context.newPage();
+  const session = { context, wpPage, smgPage, crashed: false };
+  for (const page of [wpPage, smgPage]) {
+    page.once('crash', () => {
+      session.crashed = true;
+      console.log('PI_BROWSER_TAB_GECRASHT | nieuwe sessie bij volgende controle');
+    });
+  }
   await wpPage.goto(WP_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
   await smgPage.goto(SMG_BASE, { waitUntil: 'domcontentloaded' }).catch(() => {});
-  return { context, wpPage, smgPage };
+  return session;
 }
 
 function browserSessionAlive(session) {
-  if (!session) return false;
+  if (!session || session.crashed) return false;
   try {
     const browser = session.context.browser();
     return !session.wpPage.isClosed() &&
@@ -1177,7 +1184,6 @@ async function main() {
       await notifyConnection({ state: 'SCANFOUT' }, notificationStates).catch((notifyError) =>
         console.log('DASHBOARD_MELDING_MISLUKT | ' + notifyError.message)
       );
-      if (!browserSessionAlive(session)) session = null;
       console.log('OPNIEUW_PROBEREN | volgende poging over ' + Math.round(retryDelay / 1000) + ' seconden');
     }
     if (retrySoon) {

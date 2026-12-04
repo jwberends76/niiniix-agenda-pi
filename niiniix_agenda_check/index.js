@@ -111,14 +111,31 @@ function bookingFingerprint(booking) {
   return [booking.date, booking.start, booking.endDate, booking.end].join('|');
 }
 
-function bookingIsPast(booking) {
-  const today = localDateString();
+function localTimeString(value) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).format(value);
+}
+
+function bookingsToCheck(bookings, now = new Date()) {
+  const today = localDateString(now);
+  const time = localTimeString(now);
+  // WordPress stores a local clock time without an offset. During the autumn clock
+  // change, keep a 02:xx block until its second possible ending has passed.
+  const repeatedHourAhead = localTimeString(new Date(now.getTime() + 3600000)) === time;
+  return bookings.filter(booking => {
+    const window = expectedWindow(booking);
+    if (window.endDate !== today) return window.endDate > today;
+    return window.end > time || (repeatedHourAhead && window.end.slice(0, 2) === time.slice(0, 2));
+  });
+}
+
+function bookingHasStarted(booking) {
+  const now = new Date();
+  const today = localDateString(now);
   if (booking.date < today) return true;
   if (booking.date > today) return false;
-  const now = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Europe/Amsterdam', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).format(new Date());
-  return toMinutes(booking.start) <= toMinutes(now);
+  return toMinutes(booking.start) <= toMinutes(localTimeString(now));
 }
 
 function weekdayName(date) {
@@ -1015,11 +1032,15 @@ async function scan(wpPage, smgPage, options = {}, attempts = new Map()) {
     return { state: 'TEST_REFERENCE_NOT_FOUND', site: 'WordPress', checked: 0, results: [], testRef: wp.testRef };
   }
 
-  const today = localDateString();
+  const now = new Date();
+  const bookingsForScan = bookingsToCheck(wp.bookings, now);
+  console.log('BOEKINGSSELECTIE | ' + bookingsForScan.length + ' te controleren | ' +
+    (wp.bookings.length - bookingsForScan.length) + ' afgelopen overgeslagen');
+  const today = localDateString(now);
   const todayInSmg = await readDay(today);
   if (!todayInSmg.ready) return { state: todayInSmg.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: 0, results: [] };
 
-  if (wp.bookings.length === 0) {
+  if (bookingsForScan.length === 0) {
     return { state: 'GEEN_BOEKINGEN', checked: 0, results: [] };
   }
 
@@ -1030,7 +1051,7 @@ async function scan(wpPage, smgPage, options = {}, attempts = new Map()) {
   const results = [];
 
   const byDate = new Map();
-  for (const booking of wp.bookings) {
+  for (const booking of bookingsForScan) {
     if (!byDate.has(booking.date)) byDate.set(booking.date, []);
     byDate.get(booking.date).push(booking);
   }
@@ -1061,7 +1082,7 @@ async function scan(wpPage, smgPage, options = {}, attempts = new Map()) {
       } else if (matches.length === 1) {
         status = 'OK';
         updated[booking.ref] = fingerprint;
-      } else if (bookingIsPast(booking)) {
+      } else if (bookingHasStarted(booking)) {
         status = 'VERLEDEN_BLOK_ONTBREEKT';
       } else {
         try {
@@ -1308,6 +1329,7 @@ module.exports = {
   ensureAgenda,
   loginFeedback,
   addDays,
+  bookingsToCheck,
   expectedWindow,
   inferSmgEventEnds,
   isAvailabilityEvent,

@@ -9,6 +9,7 @@ Home Assistant-app voor de Raspberry Pi 4. De app gebruikt een blijvende Chromiu
 
 - Iedere tien minuten leest de app eigen websiteboekingen (`NNX-`) en handmatige WordPress-boekingen (`HAND-`) voor de komende veertien kalendermaanden en vergelijkt die met SMG-kamer 804.
 - Geannuleerde boekingen en agenda-items uit andere bronnen worden overgeslagen.
+- Zodra het SMG-tijdvak inclusief schoonmaak is afgelopen, slaat de app de boeking over bij volgende controles. Hiervoor geldt de lokale tijd in Rosmalen.
 - Voor een toekomstige boeking maakt hij alleen een ontbrekend SMG-event van het type Bezet: van starttijd tot minstens 30 minuten na de eindtijd, afgerond op het eerstvolgende kwartier dat SMG aanbiedt.
 - Een bestaand passend Bezet-event wordt herkend en niet dubbel aangemaakt.
 - Bij een ander boekingsblok, een gewijzigde boeking of een onduidelijke overlap maakt de app niets aan en waarschuwt hij.

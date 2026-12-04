@@ -1,4 +1,5 @@
 const fs = require('node:fs/promises');
+const { createHash } = require('node:crypto');
 
 const WP_BASE = 'https://privesaunarosmalen.nl/wp-admin/admin.php?page=nnx-bookings';
 const SMG_BASE = 'https://hosts.specialmoments.group/rooms/804/planning';
@@ -133,9 +134,9 @@ async function bodyText(page) {
 
 async function pageFailureState(page) {
   const url = page.url();
-  if (/\/wp-login\.php|\/(?:login|signin|sign-in)(?:\/|$)/i.test(url)) return 'LOGIN_REQUIRED';
+  if (/\/wp-login\.php|\/(?:login|signin|sign-in)(?:[/?#]|$)/i.test(new URL(url).pathname)) return 'LOGIN_REQUIRED';
   try {
-    if (await page.locator('input[type="password"]:visible').count()) return 'LOGIN_REQUIRED';
+    if (await page.locator('input[type="password"]:visible, input[autocomplete="one-time-code"]:visible').count()) return 'LOGIN_REQUIRED';
   } catch {}
   return 'VERBINDING_VERLOREN';
 }
@@ -143,7 +144,7 @@ async function pageFailureState(page) {
 async function isWpReady(page, month) {
   try {
     const url = new URL(page.url());
-    if (!url.pathname.endsWith('/wp-admin/admin.php') ||
+    if (url.origin !== new URL(WP_BASE).origin || url.pathname !== '/wp-admin/admin.php' ||
         url.searchParams.get('page') !== 'nnx-bookings' ||
         url.searchParams.get('nnx_month') !== month) return false;
   } catch {
@@ -159,7 +160,8 @@ function smgDateLabel(date) {
 }
 
 async function isSmgReady(page, date) {
-  if (!page.url().includes('/rooms/804/planning')) return false;
+  const url = new URL(page.url());
+  if (url.origin !== new URL(SMG_BASE).origin || url.pathname.replace(/\/$/, '') !== '/rooms/804/planning') return false;
   const expectedMonth = new Intl.DateTimeFormat('nl-NL', {
     timeZone: 'Europe/Amsterdam', month: 'long', year: 'numeric',
   }).format(new Date(date + 'T12:00:00Z')).replace(/,/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -618,7 +620,7 @@ async function smgDomDiagnostics(page) {
   return { ...documentDiagnostics, frames, closedShadow };
 }
 
-async function collectWebsiteBookings(page, options = {}) {
+async function collectWebsiteBookings(page, options = {}, attempts = new Map()) {
   const records = new Map();
   const testRef = String(options.test_booking_ref || '').trim().toUpperCase();
   const testMonth = String(options.test_booking_month || '').trim();
@@ -638,10 +640,10 @@ async function collectWebsiteBookings(page, options = {}) {
       return { ready: false, state: 'VERBINDING_VERLOREN', bookings: [] };
     }
     await page.waitForTimeout(900);
-    if (!(await isWpReady(page, month))) {
+    const ready = await ensureAgenda(page, 'WordPress', url, () => isWpReady(page, month), options, attempts);
+    if (!ready) {
       const state = await pageFailureState(page);
-      const title = await page.title().catch(() => '');
-      console.log('WORDPRESS_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title);
+      console.log('WORDPRESS_PAGINA_NIET_KLAAR | ' + state);
       return { ready: false, state, bookings: [] };
     }
 
@@ -658,17 +660,19 @@ async function collectWebsiteBookings(page, options = {}) {
   return { ready: true, bookings: [...records.values()], testRef: testRef || null };
 }
 
-async function readSmgDay(page, date) {
+async function readSmgDay(page, date, options = {}, attempts = new Map()) {
+  const url = SMG_BASE + '?date=' + date;
   try {
-    await page.goto(SMG_BASE + '?date=' + date, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
   } catch (error) {
     console.log('SMG_NAVIGATIE_MISLUKT | ' + error.message);
     return { ready: false, state: 'VERBINDING_VERLOREN', events: [] };
   }
   await page.waitForTimeout(700);
-  if (!(await isSmgReady(page, date))) {
+  if (!(await ensureAgenda(page, 'SMG', url, () => isSmgReady(page, date), options, attempts))) {
     const pageState = await pageFailureState(page);
     const state = pageState === 'LOGIN_REQUIRED' ? pageState : 'VERBINDING_VERLOREN';
+    if (state === 'LOGIN_REQUIRED') return { ready: false, state, events: [] };
     const title = await page.title().catch(() => '');
     console.log('SMG_PAGINA_NIET_KLAAR | ' + state + ' | ' + page.url() + ' | ' + title +
       ' | FullCalendar-events=' + await page.evaluate(() =>
@@ -815,7 +819,7 @@ async function selectSmgTime(dialog, label, time, date) {
   }
 }
 
-async function createBezetEvent(page, booking, window) {
+async function createBezetEvent(page, booking, window, options, attempts) {
   await page.goto(SMG_BASE + '?date=' + booking.date, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForTimeout(700);
   if (!(await isSmgReady(page, booking.date))) throw new Error('SMG agenda niet beschikbaar');
@@ -842,7 +846,7 @@ async function createBezetEvent(page, booking, window) {
   await dialog.waitFor({ state: 'detached', timeout: 15000 }).catch(() => {});
   await page.waitForTimeout(800);
 
-  const verify = await readSmgDay(page, booking.date);
+  const verify = await readSmgDay(page, booking.date, options, attempts);
   if (!verify.ready) throw new Error('SMG-event aangemaakt, maar de agenda kon niet opnieuw worden gelezen');
   const matches = matchingBezet(verify.events, booking, window);
   if (matches.length !== 1) {
@@ -930,11 +934,11 @@ async function notifyConnection(result, states) {
     await notifyOnce(
       states,
       'connection_' + site,
-      'OFFLINE',
-      loginRequired ? 'Handmatig inloggen nodig' : 'Agenda-verbinding onderbroken',
+      loginRequired ? 'LOGIN_' + (result.loginReason || 'ONBEVESTIGD') : 'OFFLINE',
+      loginRequired ? 'Inloggen bij ' + site : 'Agenda-verbinding onderbroken',
       loginRequired
-        ? 'De sessie bij ' + site + ' is verlopen. Er is geen SMG-blok geplaatst. Open de Pi-browser en log daar handmatig in. De Pi probeert het bij de volgende controle opnieuw.'
-        : 'De Pi kan ' + site + ' nu niet bereiken. Er is geen SMG-blok geplaatst. Controleer de verbinding; de Pi probeert het automatisch opnieuw bij de volgende controle.',
+        ? 'De Pi wacht op toegang tot ' + site + '. ' + (LOGIN_HELP[result.loginReason] || LOGIN_HELP.ONBEVESTIGD)
+        : 'De Pi kan ' + site + ' nu niet bereiken en probeert het automatisch opnieuw.',
       loginRequired ? (site === 'SMG' ? 'SMG-login openen' : 'Website-login openen') : 'Pi-browser openen'
     );
     return;
@@ -950,7 +954,7 @@ async function notifyConnection(result, states) {
     return;
   }
   const previous = ['WordPress', 'SMG', 'app'].filter((site) =>
-    states['connection_' + site] === 'OFFLINE' || states['connection_' + site] === 'ERROR'
+    /^(OFFLINE$|ERROR$|LOGIN_)/.test(states['connection_' + site] || '')
   );
   for (const site of previous) {
     await notifyOnce(
@@ -1003,15 +1007,16 @@ async function notifyBookingResults(results, states) {
   }
 }
 
-async function scan(wpPage, smgPage, options = {}) {
-  const wp = await collectWebsiteBookings(wpPage, options);
+async function scan(wpPage, smgPage, options = {}, attempts = new Map()) {
+  const wp = await collectWebsiteBookings(wpPage, options, attempts);
+  const readDay = (date) => readSmgDay(smgPage, date, options, attempts);
   if (!wp.ready) return { state: wp.state || 'VERBINDING_VERLOREN', site: 'WordPress', checked: 0, results: [] };
   if (wp.testRef && wp.bookings.length === 0) {
     return { state: 'TEST_REFERENCE_NOT_FOUND', site: 'WordPress', checked: 0, results: [], testRef: wp.testRef };
   }
 
   const today = localDateString();
-  const todayInSmg = await readSmgDay(smgPage, today);
+  const todayInSmg = await readDay(today);
   if (!todayInSmg.ready) return { state: todayInSmg.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: 0, results: [] };
 
   if (wp.bookings.length === 0) {
@@ -1033,7 +1038,7 @@ async function scan(wpPage, smgPage, options = {}) {
   for (const [date, bookings] of byDate) {
     let day = dayCache.get(date);
     if (!day) {
-      day = await readSmgDay(smgPage, date);
+      day = await readDay(date);
       if (!day.ready) return { state: day.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: results.length, results };
       dayCache.set(date, day);
     }
@@ -1060,19 +1065,12 @@ async function scan(wpPage, smgPage, options = {}) {
         status = 'VERLEDEN_BLOK_ONTBREEKT';
       } else {
         try {
-          await createBezetEvent(smgPage, booking, window);
+          await createBezetEvent(smgPage, booking, window, options, attempts);
           status = 'GESLOTEN';
           updated[booking.ref] = fingerprint;
-          day = await readSmgDay(smgPage, date);
-          if (day.ready) dayCache.set(date, day);
         } catch (error) {
           status = 'SLUITEN_MISLUKT';
           console.log('SMG_AANMAKEN_MISLUKT | ' + booking.ref + ' | ' + error.message);
-          const refreshed = await readSmgDay(smgPage, date);
-          if (refreshed.ready) {
-            day = refreshed;
-            dayCache.set(date, day);
-          }
         }
       }
 
@@ -1084,6 +1082,14 @@ async function scan(wpPage, smgPage, options = {}) {
         smgExpectedEnd: window.end,
         status,
       });
+      if (status === 'GESLOTEN' || status === 'SLUITEN_MISLUKT') {
+        day = await readDay(date);
+        if (!day.ready) {
+          await writeJson(SNAPSHOT_FILE, { byRef: updated });
+          return { state: day.state || 'VERBINDING_VERLOREN', site: 'SMG', checked: results.length, results };
+        }
+        dayCache.set(date, day);
+      }
     }
   }
 
@@ -1134,36 +1140,98 @@ function browserSessionAlive(session) {
   }
 }
 
-async function restoreLogin(session, site, options, attempted) {
+const LOGIN_HELP = {
+  GEGEVENS_ONTBREKEN: 'Vul de gebruikersnaam en het wachtwoord in de instellingen van de add-on in.',
+  GEBRUIKERSNAAM_GEWEIGERD: 'De site herkent de gebruikersnaam niet. Controleer de gebruikersnaam in de instellingen van de add-on.',
+  WACHTWOORD_GEWEIGERD: 'De site heeft het wachtwoord geweigerd. Controleer het wachtwoord in de instellingen van de add-on.',
+  GEGEVENS_GEWEIGERD: 'De site heeft de inloggegevens geweigerd. Controleer de gebruikersnaam en het wachtwoord in de instellingen van de add-on.',
+  EXTRA_CONTROLE: 'Open de Pi-browser om de extra inlogcontrole af te ronden.',
+  FORMULIER_ONBEKEND: 'Open de Pi-browser om het inlogscherm te controleren.',
+  ONBEVESTIGD: 'De agenda is nog niet bereikbaar. De Pi probeert het automatisch opnieuw.',
+};
+
+function loginFeedback(message) {
+  if (/too many|te veel|captcha|two.factor|twee.factor|verification code|verificatiecode|one.time|authenticator/i.test(message)) return 'EXTRA_CONTROLE';
+  if (/not registered|unknown username|unknown email|niet geregistreerd|onbekende gebruikersnaam|onbekend e.mailadres/i.test(message)) return 'GEBRUIKERSNAAM_GEWEIGERD';
+  if (/(?:wachtwoord|password).*(?:incorrect|onjuist|verkeerd|niet correct)|(?:incorrect|wrong|onjuist|verkeerd) (?:password|wachtwoord)/i.test(message)) return 'WACHTWOORD_GEWEIGERD';
+  if (/invalid credentials|credentials do not match|ongeldige inloggegevens|ongeldige combinatie/i.test(message)) return 'GEGEVENS_GEWEIGERD';
+  return '';
+}
+
+async function submitLogin(page, origin, user, password) {
+  if (new URL(page.url()).origin !== origin) return 'FORMULIER_ONBEKEND';
+  const challenge = page.locator('input:is([autocomplete="one-time-code"],[name="otp"],[name="authcode"],[name="wfls-token"]):visible, iframe[title*="captcha" i]:visible');
+  if (await challenge.count()) return 'EXTRA_CONTROLE';
+  const form = page.locator('form:visible').filter({ has: page.locator('input[type="password"]:visible') });
+  if (await form.count() !== 1) return 'FORMULIER_ONBEKEND';
+  const username = form.locator('input:is([type="email"],[type="text"],[autocomplete="username"]):visible');
+  const secret = form.locator('input[type="password"]:visible');
+  const submit = form.locator('button[type="submit"]:visible,input[type="submit"]:visible,button:not([type]):visible');
+  if (await username.count() !== 1 || await secret.count() !== 1 || await submit.count() !== 1) return 'FORMULIER_ONBEKEND';
+  const trusted = () => submit.evaluate((button, expected) => {
+    const form = button.form;
+    return location.origin === expected && form &&
+      new URL(button.hasAttribute('formaction') ? button.formAction : form.action).origin === expected &&
+      (button.hasAttribute('formmethod') ? button.formMethod : form.method).toLowerCase() === 'post';
+  }, origin);
+  if (!(await trusted())) return 'FORMULIER_ONBEKEND';
+  await username.fill(user);
+  await secret.fill(password);
+  if (!(await trusted())) return 'FORMULIER_ONBEKEND';
+  const feedback = page.locator('#login_error:visible, .alert-danger:visible, .invalid-feedback:visible, [role="alert"]:visible');
+  await submit.click({ timeout: 10000 });
+  // Both a WordPress POST back to wp-login.php and an asynchronous login can finish on the same URL.
+  await Promise.any([
+    secret.waitFor({ state: 'hidden', timeout: 12000 }),
+    feedback.first().waitFor({ state: 'visible', timeout: 12000 }),
+    challenge.first().waitFor({ state: 'visible', timeout: 12000 }),
+  ]).catch(() => {});
+  if (new URL(page.url()).origin !== origin) return 'FORMULIER_ONBEKEND';
+  if (await challenge.count()) return 'EXTRA_CONTROLE';
+  return loginFeedback((await feedback.allInnerTexts()).join(' ').replace(/\s+/g, ' '));
+}
+
+async function ensureAgenda(page, site, url, isReady, options, attempts) {
+  if (await isReady()) {
+    attempts.delete(site);
+    return true;
+  }
+  if (await pageFailureState(page) !== 'LOGIN_REQUIRED') return false;
   const wordpress = site === 'WordPress';
-  if (!wordpress && site !== 'SMG') return;
-  const page = wordpress ? session.wpPage : session.smgPage;
   const origin = new URL(wordpress ? WP_BASE : SMG_BASE).origin;
   const prefix = wordpress ? 'wordpress' : 'smg';
   const user = options[prefix + '_username'];
   const password = options[prefix + '_password'];
-  if (!user || !password || attempted.has(site) || new URL(page.url()).origin !== origin) return;
-  // Only submit a conventional password form back to the configured HTTPS host.
-  const form = page.locator('form:visible').filter({ has: page.locator('input[type="password"]:visible') });
-  if (await form.count() !== 1) return;
-  const action = await form.evaluate(el => el.action);
-  if (new URL(action).origin !== origin) return;
-  const username = form.locator('input:is([type="email"],[type="text"],[autocomplete="username"]):visible');
-  const secret = form.locator('input[type="password"]:visible');
-  const submit = form.locator('button[type="submit"]:visible,input[type="submit"]:visible,button:not([type]):visible');
-  if (await username.count() !== 1 || await secret.count() !== 1 || await submit.count() !== 1) return;
-  attempted.add(site);
-  await username.fill(user);
-  await secret.fill(password);
-  if (new URL(page.url()).origin !== origin || new URL(await form.evaluate(el => el.action)).origin !== origin) return;
-  await submit.click({ timeout: 10000 });
-  console.log('AANMELDING_VERZONDEN | ' + site);
+  const key = createHash('sha256').update(JSON.stringify([user, password])).digest('hex');
+  const previous = attempts.get(site);
+  if (previous?.key === key && Date.now() < previous.next) return false;
+  const delay = previous?.key === key ? Math.min(previous.delay * 2, 3600000) : 60000;
+  let reason = 'ONBEVESTIGD';
+  try {
+    reason = user && password ? await submitLogin(page, origin, user, password) : 'GEGEVENS_ONTBREKEN';
+    if (!reason) {
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      if (await isReady()) {
+        attempts.delete(site);
+        console.log('AGENDA_LOGIN_HERSTELD | ' + site);
+        return true;
+      }
+      reason = 'ONBEVESTIGD';
+    }
+  } catch {
+    reason = 'ONBEVESTIGD';
+  }
+  const pause = reason.endsWith('_GEWEIGERD') || reason === 'GEGEVENS_ONTBREKEN';
+  const next = pause ? Infinity : Date.now() + (reason === 'EXTRA_CONTROLE' ? Math.max(delay, 1800000) : delay);
+  attempts.set(site, { key, reason, next, delay });
+  console.log('AGENDA_LOGIN | ' + site + ' | ' + reason);
+  return false;
 }
 
 async function main() {
   console.log('Agenda-automatisering gestart. Alleen ontbrekende toekomstige Bezet-blokken voor eigen website- en handmatige boekingen worden aangemaakt. Bestaande SMG-events en WordPress-boekingen worden niet aangepast of verwijderd. Controle elke tien minuten.');
   const notificationStates = await readJson(NOTIFICATION_STATE_FILE, {});
-  const attemptedLogins = new Set();
+  const attemptedLogins = new Map();
   let session = null;
   let retryDelay = 60 * 1000;
 
@@ -1177,19 +1245,17 @@ async function main() {
         console.log('PI_BROWSER_OPNIEUW_VERBONDEN | Chromium-sessie geopend');
       }
       const options = await readJson(OPTIONS_FILE, {});
-      const result = await scan(session.wpPage, session.smgPage, options);
-      if (result.state === 'LOGIN_REQUIRED') {
-        await restoreLogin(session, result.site, options, attemptedLogins).catch(() =>
-          console.log('AUTOMATISCHE_LOGIN_NIET_VOLTOOID | ' + result.site));
-      } else if (result.state === 'VERBINDING_VERLOREN' && retryDelay > 60000) {
+      const result = await scan(session.wpPage, session.smgPage, options, attemptedLogins);
+      if (result.state === 'LOGIN_REQUIRED') result.loginReason = attemptedLogins.get(result.site)?.reason;
+      if (result.state === 'VERBINDING_VERLOREN' && retryDelay > 60000) {
         await session.context.close().catch(() => {});
         session = null;
       }
-      if (!['LOGIN_REQUIRED', 'VERBINDING_VERLOREN', 'SCANFOUT'].includes(result.state)) attemptedLogins.clear();
       const report = { checkedAt: started, ...result };
       await writeJson(STATUS_FILE, report);
       console.log(report.state + ' | ' + (report.checked || 0) + ' boekingen gecontroleerd' +
         (report.site ? ' | site ' + report.site : '') +
+        (report.loginReason ? ' | ' + report.loginReason : '') +
         (report.testRef ? ' | tijdelijke test ' + report.testRef : '') + ' | ' + started);
       await notifyConnection(report, notificationStates).catch((error) =>
         console.log('DASHBOARD_MELDING_MISLUKT | ' + error.message)
@@ -1239,6 +1305,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  ensureAgenda,
+  loginFeedback,
   addDays,
   expectedWindow,
   inferSmgEventEnds,

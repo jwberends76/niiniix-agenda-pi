@@ -1249,12 +1249,34 @@ async function ensureAgenda(page, site, url, isReady, options, attempts) {
   return false;
 }
 
+function manualScanTrigger(input) {
+  let wake;
+  const lines = require('node:readline').createInterface({ input });
+  lines.on('line', line => {
+    if (line.trim() === '"sync_agenda"') wake?.();
+  });
+  return function waitForNextScan(delay) {
+    return new Promise(resolve => {
+      function finish(manual) {
+        clearTimeout(timer);
+        wake = undefined;
+        resolve(manual);
+      }
+      const timer = setTimeout(() => finish(false), Math.max(0, delay));
+      wake = () => finish(true);
+    });
+  };
+}
+
 async function main() {
   console.log('Agenda-automatisering gestart. Alleen ontbrekende toekomstige Bezet-blokken voor eigen website- en handmatige boekingen worden aangemaakt. Bestaande SMG-events en WordPress-boekingen worden niet aangepast of verwijderd. Controle elke tien minuten.');
   const notificationStates = await readJson(NOTIFICATION_STATE_FILE, {});
   const attemptedLogins = new Map();
   let session = null;
   let retryDelay = 60 * 1000;
+  const waitForNextScan = manualScanTrigger(process.stdin);
+  let manual = false;
+  let scheduledAt = 0;
 
   while (true) {
     const started = new Date().toISOString();
@@ -1308,13 +1330,11 @@ async function main() {
       );
       console.log('OPNIEUW_PROBEREN | volgende poging over ' + Math.round(retryDelay / 1000) + ' seconden');
     }
-    if (retrySoon) {
-      await sleep(retryDelay);
-      retryDelay = Math.min(retryDelay * 2, INTERVAL_MS);
-    } else {
-      retryDelay = 60 * 1000;
-      await sleep(INTERVAL_MS);
-    }
+    const now = Date.now();
+    if (!manual || now >= scheduledAt) scheduledAt = now + (retrySoon ? retryDelay : INTERVAL_MS);
+    retryDelay = retrySoon ? Math.min(retryDelay * 2, INTERVAL_MS) : 60000;
+    manual = await waitForNextScan(scheduledAt - now);
+    if (manual) console.log('Handmatige agendasynchronisatie gestart.');
   }
 }
 
@@ -1326,6 +1346,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  manualScanTrigger,
   ensureAgenda,
   loginFeedback,
   addDays,

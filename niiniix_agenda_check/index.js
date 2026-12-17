@@ -1184,17 +1184,30 @@ async function submitLogin(page, origin, user, password) {
   const challenge = page.locator('input:is([autocomplete="one-time-code"],[name="otp"],[name="authcode"],[name="wfls-token"]):visible, iframe[title*="captcha" i]:visible');
   if (await challenge.count()) return 'EXTRA_CONTROLE';
   const form = page.locator('form:visible').filter({ has: page.locator('input[type="password"]:visible') });
+  const smg = origin === new URL(SMG_BASE).origin;
+  if (smg) {
+    // SMG renders its sign-in form after DOMContentLoaded.
+    await form.first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
+    if (await challenge.count()) return 'EXTRA_CONTROLE';
+  }
   if (await form.count() !== 1) return 'FORMULIER_ONBEKEND';
   const username = form.locator('input:is([type="email"],[type="text"],[autocomplete="username"]):visible');
   const secret = form.locator('input[type="password"]:visible');
   const submit = form.locator('button[type="submit"]:visible,input[type="submit"]:visible,button:not([type]):visible');
   if (await username.count() !== 1 || await secret.count() !== 1 || await submit.count() !== 1) return 'FORMULIER_ONBEKEND';
-  const trusted = () => submit.evaluate((button, expected) => {
+  const trusted = () => submit.evaluate((button, { expected, smg }) => {
     const form = button.form;
-    return location.origin === expected && form &&
-      new URL(button.hasAttribute('formaction') ? button.formAction : form.action).origin === expected &&
-      (button.hasAttribute('formmethod') ? button.formMethod : form.method).toLowerCase() === 'post';
-  }, origin);
+    if (location.origin !== expected || !form ||
+        new URL(button.hasAttribute('formaction') ? button.formAction : form.action).origin !== expected) return false;
+    if ((button.hasAttribute('formmethod') ? button.formMethod : form.method).toLowerCase() === 'post') return true;
+    // The SMG SPA authenticates via JavaScript. Never allow native GET submission.
+    if (!smg || location.pathname !== '/login' || form.hasAttribute('method') ||
+        form.hasAttribute('action') || button.hasAttribute('formaction') ||
+        button.hasAttribute('formmethod') || button.type !== 'submit' ||
+        !/^(inloggen|log in|sign in)$/i.test(button.textContent.trim())) return false;
+    form.addEventListener('submit', event => event.preventDefault(), { capture: true });
+    return true;
+  }, { expected: origin, smg });
   if (!(await trusted())) return 'FORMULIER_ONBEKEND';
   await username.fill(user);
   await secret.fill(password);

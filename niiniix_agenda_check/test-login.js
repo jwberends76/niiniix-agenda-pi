@@ -90,3 +90,48 @@ test('herstelt sessies en controleert toegang tot de beschermde agenda', {
     });
   }
 });
+
+test('SMG JavaScript login zonder native GET of onveilige omleiding', {
+  skip: process.env.AGENDA_BROWSER_TEST !== '1',
+}, async t => {
+  const { chromium } = require('playwright');
+  const browser = await chromium.launch({ executablePath: process.env.AGENDA_CHROMIUM || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const origin = 'https://hosts.specialmoments.group';
+  const calendar = origin + '/rooms/804/planning';
+  const requests = [];
+  let attributes = '';
+  let authenticated = false;
+  await page.route('**/*', async route => {
+    const req = route.request();
+    requests.push([req.method(), req.url()]);
+    if (req.url() === calendar && authenticated)
+      return route.fulfill({ contentType: 'text/html', body: '<h1>Agenda</h1>' });
+    if (req.url() === origin + '/session' && req.method() === 'POST') {
+      authenticated = true;
+      return route.fulfill({ body: 'ok' });
+    }
+    return route.fulfill({ contentType: 'text/html', body:
+      '<form hidden ' + attributes + '><input type="text" name="user"><input type="password" name="secret">' +
+      '<button type="submit">Inloggen</button></form><script>' +
+      'const f=document.querySelector("form");setTimeout(()=>f.hidden=false,120);' +
+      'f.onsubmit=async()=>{await fetch("/session",{method:"POST"});f.remove()};</script>' });
+  });
+  const run = async path => {
+    await page.goto(origin + path);
+    return ensureAgenda(page, 'SMG', calendar, async () => page.url() === calendar &&
+      await page.getByText('Agenda').count() === 1,
+      { smg_username: 'fixture', smg_password: 'fixture' }, new Map());
+  };
+  for (const attr of ['method="get"', 'action="https://invalid.example/"']) {
+    attributes = attr;
+    assert.equal(await run('/login'), false);
+  }
+  attributes = '';
+  assert.equal(await run('/signin'), false);
+  assert.equal(authenticated, false);
+  assert.equal(await run('/login'), true);
+  assert.deepEqual(requests.filter(([method]) => method === 'POST'), [['POST', origin + '/session']]);
+  assert.ok(requests.every(([,url]) => url.startsWith(origin + '/') && !url.includes('?')));
+});
